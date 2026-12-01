@@ -1,7 +1,13 @@
 # Configuration
 
-Configuration is read from **environment variables** (12-factor). Locally, put them in a `.env` file (copied from `.env.example`);
-`.env` is read by both `docker compose` and the `Makefile`, and must never be committed.
+Configuration is read from **environment variables** (12-factor). Two local files hold them, both git-ignored:
+
+| File | Template | Read by |
+|---|---|---|
+| `.env` | `.env.example` | `docker compose` and the `Makefile` (infrastructure ports/credentials) |
+| `services/<svc>/.env` | `services/<svc>/.env.example` | `make run SERVICE=<svc>` |
+
+Never commit real secrets. Invalid or missing required values make the service **refuse to start** with a clear error.
 
 ## Local infrastructure (docker compose)
 
@@ -21,7 +27,7 @@ Other fixed Redpanda ports: `18081` (schema registry), `18082` (HTTP proxy), `19
 
 | Variable | Default | Description |
 |---|---|---|
-| `SERVICE` | `booking` | Service targeted by `run` and `migrate-*` |
+| `SERVICE` | `booking` | Service targeted by `run`, `generate`, `build-bin` and `migrate-*` |
 | `DB_URL` | built from the `POSTGRES_*` variables | Connection string used by goose for migrations |
 
 Override on the command line: `make migrate-up SERVICE=booking DB_URL=postgres://...`.
@@ -30,4 +36,23 @@ Override on the command line: `make migrate-up SERVICE=booking DB_URL=postgres:/
 
 ### booking
 
-No configuration variables yet.
+| Variable | Default | Required | Description |
+|---|---|---|---|
+| `DATABASE_URL` | — | ✅ | PostgreSQL connection string. Removed from the environment after reading |
+| `DATABASE_MAX_CONNS` | `10` | | Max connections in the pool |
+| `JWT_SECRET` | — | ✅ | HMAC key for access tokens, **≥ 32 bytes** (`openssl rand -base64 48`). Removed from the environment after reading |
+| `JWT_ISSUER` | `ticket-booking` | | `iss` claim |
+| `JWT_AUDIENCE` | `ticket-booking-api` | | `aud` claim |
+| `ACCESS_TOKEN_TTL` | `15m` | | Access token lifetime (Go duration) |
+| `REFRESH_TOKEN_TTL` | `720h` | | Refresh token lifetime; must be longer than the access token TTL |
+| `HTTP_ADDR` | `:8000` | | Listen address |
+| `HTTP_READ_HEADER_TIMEOUT` | `5s` | | Max time to read request headers (Slowloris protection) |
+| `HTTP_READ_TIMEOUT` | `15s` | | Max time to read the whole request |
+| `HTTP_WRITE_TIMEOUT` | `15s` | | Max time to write the response |
+| `HTTP_IDLE_TIMEOUT` | `60s` | | Keep-alive idle timeout |
+| `HTTP_SHUTDOWN_DELAY` | `0s` | | After SIGTERM, keep serving this long while `/readyz` returns 503 (set ~5–10s on Kubernetes) |
+| `HTTP_SHUTDOWN_TIMEOUT` | `20s` | | Max time to wait for in-flight requests during shutdown |
+| `LOG_LEVEL` | `info` | | `debug`, `info`, `warn`, `error` |
+| `DOCS_ENABLED` | `true` | | Serve Swagger UI at `/docs` and the spec at `/openapi.yaml` |
+
+Durations use Go syntax: `300ms`, `15s`, `10m`, `720h`.

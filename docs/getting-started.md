@@ -12,6 +12,7 @@ How to set up the local development environment, run the code and run the tests.
 | curl, git | any | |
 
 Go must be on your `PATH` (e.g. add `export PATH=$PATH:/usr/local/go/bin:$HOME/go/bin` to `~/.zshrc`).
+Docker is needed both for the local infrastructure and for the integration/e2e tests.
 
 ## First-time setup
 
@@ -19,10 +20,11 @@ Go must be on your `PATH` (e.g. add `export PATH=$PATH:/usr/local/go/bin:$HOME/g
 git clone https://github.com/huydevct/ticket-booking.git
 cd ticket-booking
 
-cp .env.example .env   # optional — defaults are used when .env is missing
-make tools             # install golangci-lint, goose, sqlc (pinned) into ./bin
-make up                # start local infrastructure and wait until healthy
-make ps                # every container should be (healthy)
+cp .env.example .env                                       # optional — infra ports/credentials
+cp services/booking/.env.example services/booking/.env     # booking service config (required for make run)
+make tools                                                 # install golangci-lint, goose, sqlc (pinned) into ./bin
+make up                                                    # start local infrastructure and wait until healthy
+make migrate-up                                            # create the database schema
 ```
 
 After `make up`:
@@ -34,48 +36,70 @@ After `make up`:
 | Redpanda (Kafka API) | `localhost:19092` |
 | Redpanda Console | http://localhost:8080 |
 
-To change ports, see [configuration.md](configuration.md).
+To change ports or settings, see [configuration.md](configuration.md).
 
-## Running the code
-
-```bash
-make run                     # run the booking API (SERVICE=booking by default)
-make run SERVICE=<name>      # run another service
-make build                   # check that every module compiles
-```
-
-Equivalent plain Go commands:
+## Running the API
 
 ```bash
-go run ./services/booking/cmd/api
-go build -o bin/booking-api ./services/booking/cmd/api
+make run          # booking API on http://localhost:8000 (loads services/booking/.env)
 ```
 
-**Debugging in VS Code:** open the service's `main.go`, set a breakpoint, press **F5** → *Go: Launch Package*.
+| URL | What |
+|---|---|
+| http://localhost:8000/docs | Swagger UI — try every endpoint from the browser |
+| http://localhost:8000/openapi.yaml | OpenAPI spec |
+| http://localhost:8000/readyz | Readiness (checks the database) |
+
+Stop with `Ctrl+C` — the server shuts down gracefully (in-flight requests finish). Press `Ctrl+C` twice to force quit.
+
+### Trying the API
+
+1. Open [`services/booking/api.http`](../services/booking/api.http) in VS Code (REST Client extension) or use Swagger UI.
+2. Register `admin@example.com`, then grant it the admin role:
+   ```bash
+   make promote-admin email=admin@example.com
+   ```
+3. Log in (again) to get a token that carries the admin role, then create a venue, an event, seats, and publish.
+
+Swagger UI: click **Authorize** and paste the `access_token` from the login response.
+
+### Building a binary
+
+```bash
+make build        # compile every module (checks only, no output)
+make build-bin    # dist/booking-api (static, stripped)
+```
+
+**Debugging in VS Code:** open `services/booking/cmd/api/main.go`, set a breakpoint, press **F5** → *Go: Launch Package*.
+Set `"envFile": "${workspaceFolder}/services/booking/.env"` in the launch configuration so the service gets its config.
 
 ## Running tests
 
 ```bash
-make test    # go test -race -count=1 ./... for every module
-make cover   # with coverage → coverage/<module>.out
-make lint    # golangci-lint
-make fmt     # auto-format (gofumpt + goimports)
-make check   # lint + test — same as CI
+make test        # all tests: unit + integration + e2e (needs Docker), with -race
+make test-unit   # unit tests only (-short skips everything that needs Docker) — fast
+make cover       # all tests with coverage → coverage/<module>.out
+make lint        # golangci-lint
+make fmt         # auto-format (gofumpt + goimports)
+make check       # lint + test — same as CI
 ```
+
+Integration and e2e tests start their own PostgreSQL container (testcontainers); they do **not** touch the database from `make up`.
 
 Running a subset (from inside the module directory):
 
 ```bash
 cd services/booking
-go test -race -count=1 -v -run 'TestName' ./...
+go test -race -count=1 -v -run 'TestAuthFlow/refresh' ./internal/e2e/
 ```
 
 | Flag | Meaning |
 |---|---|
 | `-race` | Detect data races |
 | `-count=1` | Bypass the test result cache |
+| `-short` | Skip tests that need Docker |
 | `-v` | Verbose output |
-| `-run <regex>` | Only run tests whose name matches |
+| `-run <regex>` | Only run tests whose name matches (`Parent/Subtest` works) |
 
 View coverage as HTML: `go tool cover -html=coverage/booking.out`.
 
@@ -83,7 +107,7 @@ View coverage as HTML: `go tool cover -html=coverage/booking.out`.
 
 ```bash
 make down    # stop containers, keep data
-make nuke    # stop containers and delete all local data (reset the DB)
+make nuke    # stop containers and delete all local data (then run make migrate-up again)
 make clean   # remove coverage/, dist/
 ```
 
@@ -91,9 +115,14 @@ make clean   # remove coverage/, dist/
 
 | Symptom | Cause / fix |
 |---|---|
-| `Bind for 0.0.0.0:<port> failed: port is already allocated` | The port is in use → change it in `.env` (e.g. `POSTGRES_PORT=15432`) and run `make up` again |
+| `missing services/booking/.env` | `cp services/booking/.env.example services/booking/.env` |
+| `invalid configuration: JWT_SECRET must be at least 32 bytes` | Set a longer `JWT_SECRET` in `services/booking/.env` (`openssl rand -base64 48`) |
+| `ping database: ... connection refused` | Infrastructure is not running → `make up` |
+| `relation "users" does not exist` | Schema not created → `make migrate-up` |
+| `Bind for 0.0.0.0:<port> failed: port is already allocated` | The port is in use → change it in `.env` / `services/booking/.env` and restart |
+| 403 `admin role required` right after `make promote-admin` | The role is inside the access token — log in again |
+| Tests fail with `Cannot connect to the Docker daemon` | Start Docker, or run `make test-unit` |
 | `go: command not found` when running `make` | Go is not on your shell's `PATH` |
-| `permission denied ... docker.sock` | Your user is not in the `docker` group: `sudo usermod -aG docker $USER`, then log in again |
-| `goose run: ... no migration files found` | The service has no migrations yet — expected |
-| A container never becomes `healthy` | Check its logs: `make logs s=<service>`; reset data with `make nuke && make up` |
-| Lint reports formatting issues | Run `make fmt` |
+| `permission denied ... docker.sock` | `sudo usermod -aG docker $USER`, then log in again |
+| A container never becomes `healthy` | `make logs s=<service>`; reset with `make nuke && make up` |
+| Lint reports formatting issues | `make fmt` |

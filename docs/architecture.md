@@ -11,9 +11,9 @@ The system starts as a **modular monolith** and splits into separate services on
 ```
 ┌────────────────────────── Developer machine ────────────────────┐
 │                                                                 │
-│   booking-api (go run)                                          │
-│        │                                                        │
-│        ▼              docker compose                            │
+│   client ──HTTP/JSON──▶ booking-api :8000  (/v1, /docs)          │
+│                              │                                  │
+│                              ▼            docker compose        │
 │   ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────────────┐ │
 │   │ Postgres │  │  Valkey  │  │ Redpanda │◄─│ Redpanda Console │ │
 │   │   :5432  │  │  :16379  │  │  :19092  │  │      :8080       │ │
@@ -21,40 +21,124 @@ The system starts as a **modular monolith** and splits into separate services on
 └─────────────────────────────────────────────────────────────────┘
 ```
 
+Valkey and Redpanda are provisioned but not used by the code yet.
+
 ## Components
 
 ### Services
 
 | Service | Module | Status | Responsibility |
 |---|---|---|---|
-| booking | `github.com/huydevct/ticket-booking/services/booking` | Scaffold | Events, venues, seats, seat holds, orders |
+| booking | `github.com/huydevct/ticket-booking/services/booking` | Core implemented | Accounts & auth, venues, events, seat maps |
 
 ### Data infrastructure
 
 | Component | Version | Role |
 |---|---|---|
 | PostgreSQL | 18 | Primary data store (source of truth) |
-| Valkey | 9.2 | Cache, distributed locks, rate limiting (open-source Redis fork) |
-| Redpanda | 26.3 | Event streaming, Kafka API compatible |
+| Valkey | 9.2 | Cache, distributed locks, rate limiting (open-source Redis fork) — planned |
+| Redpanda | 26.3 | Event streaming, Kafka API compatible — planned |
 
 ## Service internals
 
-Each service follows a **hexagonal (ports & adapters)** layout:
+The booking service follows a **hexagonal (ports & adapters)** layout:
 
 ```
-services/<name>/
-├── cmd/<binary>/      # entrypoint: load config, wire dependencies, run
-├── internal/
-│   ├── domain/        # entities, value objects, business rules — pure Go, no infrastructure imports
-│   ├── app/           # use cases; defines the interfaces (ports) it needs
-│   └── adapter/       # port implementations: http, postgres, redis, kafka, grpc
-└── migrations/        # SQL migrations (goose)
+services/booking/
+├── cmd/api/                 # entrypoint: config, wiring, HTTP server, graceful shutdown
+├── api/openapi.yaml         # HTTP contract (embedded, served at /openapi.yaml)
+├── migrations/              # goose SQL migrations (embedded for tests)
+└── internal/
+    ├── domain/              # entities + business rules — pure Go
+    ├── app/                 # use cases + ports (interfaces they depend on)
+    ├── adapter/
+    │   ├── httpapi/         # HTTP handlers, middleware, RFC 9457 errors, Swagger UI
+    │   ├── postgres/        # repositories (sqlc + pgx), unit of work, error mapping
+    │   └── authn/           # argon2id password hashing, JWT access tokens
+    ├── config/              # environment configuration
+    ├── server/              # wires adapters + use cases (shared by main and e2e tests)
+    └── platform/            # clock, logging helpers
 ```
 
-Dependency rule: `adapter → app → domain`. `domain` never imports infrastructure packages.
+Dependency rule: `adapter → app → domain`. `domain` imports no infrastructure; `app` only knows the interfaces in `app/ports.go`.
+
+| Layer | Owns | Example |
+|---|---|---|
+| domain | Invariants and state machines | An event can be published only as a draft with ≥ 1 seat and before it starts |
+| app | Orchestration, authorization, transactions | `PublishEvent` locks the event row, counts seats, calls `Event.Publish`, saves |
+| adapters | Translation to/from the outside world | `postgres.mapErr` turns a unique violation into a domain conflict → HTTP 409 |
+
+### Errors
+
+Domain and app code return `*domain.Error` with a kind (`validation`, `not_found`, `conflict`, `unauthenticated`, `forbidden`).
+The HTTP adapter maps the kind to a status code and renders an RFC 9457 problem. Any other error becomes a generic 500 and is logged with the request ID — internal details never reach clients.
+
+### Transactions
+
+`app.UnitOfWork` runs a function inside one database transaction and hands it transaction-bound repositories.
+State changes that read-then-write (publish, cancel, update, add seats, refresh token rotation) lock the row with `SELECT ... FOR UPDATE` first so concurrent requests are serialized.
+
+## Data model
+
+Full reference (columns, constraints, indexes, queries, locking): [database.md](database.md).
+
+```
+users ─┐                          venues ──< events ──< seats
+       └──< refresh_tokens                  (status)    (status, unique per event/section/row/number)
+             (family_id, replaced_by)
+```
+
+| Table | Notes |
+|---|---|
+| `users` | Lower-cased unique email, argon2id hash, role `user`/`admin` |
+| `refresh_tokens` | SHA-256 of the token only; `family_id` = one login session; `replaced_by` links rotations |
+| `venues` | Name, address |
+| `events` | `draft`/`published`/`cancelled`, ISO 4217 currency, `CHECK (ends_at > starts_at)`, index `(status, starts_at, id)` for keyset pagination |
+| `seats` | Price in minor units, status `available`/`held`/`sold`, unique `(event_id, section, row_label, number)` |
+
+IDs are UUIDv7 generated by the application (time-ordered, good index locality, usable as a pagination key).
+Timestamps come from an injected `Clock`, never from `now()` in SQL, so tests can control time.
+
+## Key flows
+
+Per-endpoint flows with sequence diagrams: [api-flows.md](api-flows.md).
+
+### Login and token refresh
+
+```
+login ──▶ verify argon2id ──▶ new family F ──▶ store hash(R1) ──▶ return JWT + R1
+refresh(R1) ──▶ tx: lock R1 ──▶ R1 revoked? ──yes──▶ revoke family F, commit, 401
+                                    │no
+                                    ▼
+                      store R2 (family F), mark R1 replaced_by R2 ──▶ return JWT + R2
+```
+
+Details and trade-offs: [ADR-0003](adr/0003-refresh-token-rotation.md).
+
+### Event lifecycle
+
+```
+draft ──(add seats, edit)──▶ draft ──publish──▶ published ──cancel──▶ cancelled
+  └────────────────────────────cancel──────────────────────────────▲
+```
+
+Non-admins only ever see `published` events; anything else returns 404 so drafts do not leak.
+
+### Request handling
+
+`requestID → accessLog → recoverer → securityHeaders → authenticate → router → handler`
+
+Every log line written with the request context includes `request_id`, which is also returned in the `X-Request-ID` header and in error bodies.
+
+### Graceful shutdown
+
+On `SIGTERM`/`SIGINT`: `/readyz` starts returning 503 → wait `HTTP_SHUTDOWN_DELAY` (lets a load balancer stop routing) → `Server.Shutdown` waits for in-flight requests up to `HTTP_SHUTDOWN_TIMEOUT` → DB pool closes.
 
 ## Architecture decisions
 
 | ADR | Title | Status |
 |---|---|---|
 | [0001](adr/0001-modular-monolith-first.md) | Start with a modular monolith, split services later | Accepted |
+| [0002](adr/0002-sqlc-pgx-instead-of-orm.md) | Use sqlc + pgx instead of an ORM | Accepted |
+| [0003](adr/0003-refresh-token-rotation.md) | Short-lived JWT + rotating refresh tokens with reuse detection | Accepted |
+| [0004](adr/0004-openapi-contract-first.md) | Hand-written OpenAPI spec enforced by contract tests | Accepted |

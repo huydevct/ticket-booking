@@ -1,0 +1,90 @@
+# Booking API — manual requests for the VS Code "REST Client" extension (humao.rest-client).
+# Click "Send Request" above each block. Responses that set variables are named with `# @name`.
+#
+# Admin flow: register admin@example.com, run `make promote-admin email=admin@example.com`, then log in again.
+
+@base = http://localhost:8000
+
+### Health
+GET {{base}}/readyz
+
+### Register
+POST {{base}}/v1/auth/register
+Content-Type: application/json
+
+{ "email": "admin@example.com", "password": "s3cret-passw0rd" }
+
+### Login
+# @name login
+POST {{base}}/v1/auth/login
+Content-Type: application/json
+
+{ "email": "admin@example.com", "password": "s3cret-passw0rd" }
+
+###
+@token = {{login.response.body.access_token}}
+@refresh = {{login.response.body.refresh_token}}
+
+### Me
+GET {{base}}/v1/me
+Authorization: Bearer {{token}}
+
+### Refresh (rotates the refresh token — sending the old one again revokes the session)
+POST {{base}}/v1/auth/refresh
+Content-Type: application/json
+
+{ "refresh_token": "{{refresh}}" }
+
+### Create venue (admin)
+# @name venue
+POST {{base}}/v1/venues
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "name": "Hoa Binh Theater", "address": "240 Ba Thang Hai, District 10, Ho Chi Minh City" }
+
+### Create event (admin)
+# @name event
+POST {{base}}/v1/events
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "venue_id": "{{venue.response.body.id}}",
+  "currency": "VND",
+  "name": "Rock Night 2030",
+  "description": "Annual rock concert",
+  "starts_at": "2030-01-31T19:00:00+07:00",
+  "ends_at": "2030-01-31T22:00:00+07:00"
+}
+
+###
+@eventId = {{event.response.body.id}}
+
+### Add seats (admin)
+POST {{base}}/v1/events/{{eventId}}/seats
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "rows": [
+    { "section": "A", "row": "1", "from": 1, "to": 20, "price": 1500000 },
+    { "section": "A", "row": "2", "from": 1, "to": 20, "price": 1200000 }
+  ]
+}
+
+### Publish (admin)
+POST {{base}}/v1/events/{{eventId}}/publish
+Authorization: Bearer {{token}}
+
+### List events (public)
+GET {{base}}/v1/events?limit=10
+
+### Seat map (public once published)
+GET {{base}}/v1/events/{{eventId}}/seats
+
+### Logout
+POST {{base}}/v1/auth/logout
+Content-Type: application/json
+
+{ "refresh_token": "{{refresh}}" }

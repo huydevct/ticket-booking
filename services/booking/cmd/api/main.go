@@ -1,15 +1,102 @@
-// Command api is the entrypoint of the booking service HTTP API.
-//
-// Phase 0 scaffold only — the real server (timeouts, graceful shutdown,
-// health checks, ...) is built in Phase 1. See docs/ROADMAP.md.
+// Command api runs the booking service HTTP API.
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/authn"
+	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/postgres"
+	"github.com/huydevct/ticket-booking/services/booking/internal/config"
+	"github.com/huydevct/ticket-booking/services/booking/internal/platform/clock"
+	"github.com/huydevct/ticket-booking/services/booking/internal/platform/logx"
+	"github.com/huydevct/ticket-booking/services/booking/internal/server"
 )
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	logger.Info("booking-api scaffold: nothing to serve yet, see docs/ROADMAP.md Phase 1")
+	if err := run(); err != nil {
+		slog.Error("booking-api stopped with error", slog.Any("error", err))
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	// ctx is cancelled on the first SIGINT/SIGTERM.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	logger := logx.New(os.Stdout, cfg.LogLevel)
+	slog.SetDefault(logger)
+
+	connectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	pool, err := postgres.Connect(connectCtx, cfg.DB.URL, cfg.DB.MaxConns)
+	cancel()
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	app, err := server.New(server.Deps{
+		Config:         cfg,
+		Pool:           pool,
+		Clock:          clock.System{},
+		Logger:         logger,
+		PasswordParams: authn.DefaultArgon2idParams,
+	})
+	if err != nil {
+		return err
+	}
+
+	srv := &http.Server{
+		Addr:              cfg.HTTP.Addr,
+		Handler:           app.Handler,
+		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout, // mitigates Slowloris
+		ReadTimeout:       cfg.HTTP.ReadTimeout,
+		WriteTimeout:      cfg.HTTP.WriteTimeout,
+		IdleTimeout:       cfg.HTTP.IdleTimeout,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+	}
+
+	serveErr := make(chan error, 1)
+	go func() {
+		logger.Info("booking-api listening", slog.String("addr", cfg.HTTP.Addr), slog.Bool("docs", cfg.DocsEnabled))
+		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
+		}
+		close(serveErr)
+	}()
+
+	select {
+	case err := <-serveErr:
+		return fmt.Errorf("http server: %w", err)
+	case <-ctx.Done():
+	}
+	stop() // a second Ctrl+C now kills the process immediately
+
+	// Graceful shutdown:
+	// 1. report not-ready so the load balancer stops sending new traffic,
+	// 2. keep serving during ShutdownDelay while that propagates,
+	// 3. stop accepting connections and wait for in-flight requests (bounded by ShutdownTimeout).
+	logger.Info("shutdown started", slog.Duration("delay", cfg.HTTP.ShutdownDelay))
+	app.Readiness.SetShuttingDown()
+	time.Sleep(cfg.HTTP.ShutdownDelay)
+
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)
+	defer cancelShutdown()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("graceful shutdown: %w", err)
+	}
+	logger.Info("shutdown complete")
+	return nil
 }

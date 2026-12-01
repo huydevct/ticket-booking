@@ -1,0 +1,265 @@
+// Package e2e_test exercises the whole booking API over HTTP against a real PostgreSQL,
+// and validates every response against api/openapi.yaml (contract test).
+package e2e_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/getkin/kin-openapi/openapi3filter"
+	"github.com/getkin/kin-openapi/routers"
+	"github.com/getkin/kin-openapi/routers/gorillamux"
+
+	"github.com/huydevct/ticket-booking/services/booking/api"
+	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/authn"
+	"github.com/huydevct/ticket-booking/services/booking/internal/config"
+	"github.com/huydevct/ticket-booking/services/booking/internal/platform/clock"
+	"github.com/huydevct/ticket-booking/services/booking/internal/server"
+	"github.com/huydevct/ticket-booking/services/booking/internal/testutil/pgtest"
+)
+
+var testDB *pgtest.DB
+
+func TestMain(m *testing.M) {
+	flag.Parse()
+	if testing.Short() {
+		fmt.Println("skipping e2e tests in -short mode")
+		os.Exit(0)
+	}
+	var err error
+	if testDB, err = pgtest.Start(context.Background()); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	testDB.Close()
+	os.Exit(code)
+}
+
+// t0 is "now" for every test; events are scheduled relative to it.
+var t0 = time.Date(2030, 1, 1, 9, 0, 0, 0, time.UTC)
+
+type env struct {
+	t      *testing.T
+	url    string
+	clock  *clock.Manual
+	srv    *server.Server
+	router routers.Router
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	if err := testDB.Reset(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	clk := clock.NewManual(t0)
+	cfg := config.Config{
+		DocsEnabled: true,
+		Auth: config.Auth{
+			JWTSecret:       strings.Repeat("k", 32),
+			JWTIssuer:       "ticket-booking",
+			JWTAudience:     "ticket-booking-api",
+			AccessTokenTTL:  15 * time.Minute,
+			RefreshTokenTTL: 24 * time.Hour,
+		},
+	}
+	srv, err := server.New(server.Deps{
+		Config: cfg, Pool: testDB.Pool, Clock: clk,
+		Logger:         slog.New(slog.DiscardHandler),
+		PasswordParams: authn.Argon2idParams{Memory: 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler)
+	t.Cleanup(ts.Close)
+
+	doc, err := openapi3.NewLoader().LoadFromData(api.OpenAPI)
+	if err != nil {
+		t.Fatalf("load openapi: %v", err)
+	}
+	if err := doc.Validate(t.Context()); err != nil {
+		t.Fatalf("openapi.yaml is invalid: %v", err)
+	}
+	doc.Servers = openapi3.Servers{{URL: ts.URL}}
+	router, err := gorillamux.NewRouter(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &env{t: t, url: ts.URL, clock: clk, srv: srv, router: router}
+}
+
+type response struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+func (r response) json(t *testing.T, dst any) {
+	t.Helper()
+	if err := json.Unmarshal(r.body, dst); err != nil {
+		t.Fatalf("decode %s: %v", r.body, err)
+	}
+}
+
+// problem decodes an RFC 9457 body.
+func (r response) problem(t *testing.T) map[string]any {
+	t.Helper()
+	if ct := r.header.Get("Content-Type"); ct != "application/problem+json" {
+		t.Fatalf("error content-type = %q, body %s", ct, r.body)
+	}
+	var p map[string]any
+	r.json(t, &p)
+	return p
+}
+
+type opt func(*http.Request)
+
+func bearer(token string) opt {
+	return func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+token) }
+}
+
+func header(k, v string) opt { return func(r *http.Request) { r.Header.Set(k, v) } }
+
+// do sends a request. body may be nil, a string (sent raw) or a value encoded as JSON.
+// Every response to a documented route is validated against the OpenAPI spec.
+func (e *env) do(method, path string, body any, opts ...opt) response {
+	e.t.Helper()
+	var raw []byte
+	switch b := body.(type) {
+	case nil:
+	case string:
+		raw = []byte(b)
+	default:
+		var err error
+		if raw, err = json.Marshal(b); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	req, err := http.NewRequestWithContext(e.t.Context(), method, e.url+path, bytes.NewReader(raw))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if raw != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for _, o := range opts {
+		o(req)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	resBody, err := io.ReadAll(res.Body)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.validate(req, res, resBody)
+	return response{status: res.StatusCode, header: res.Header, body: resBody}
+}
+
+func (e *env) validate(req *http.Request, res *http.Response, body []byte) {
+	e.t.Helper()
+	route, params, err := e.router.FindRoute(req)
+	if err != nil {
+		return // undocumented route (e.g. /docs): nothing to validate against
+	}
+	in := &openapi3filter.ResponseValidationInput{
+		RequestValidationInput: &openapi3filter.RequestValidationInput{
+			Request: req, PathParams: params, Route: route,
+			Options: &openapi3filter.Options{AuthenticationFunc: openapi3filter.NoopAuthenticationFunc},
+		},
+		Status: res.StatusCode,
+		Header: res.Header,
+		Body:   io.NopCloser(bytes.NewReader(body)),
+		Options: &openapi3filter.Options{
+			IncludeResponseStatus: true, // undocumented status codes fail the test
+		},
+	}
+	if err := openapi3filter.ValidateResponse(e.t.Context(), in); err != nil {
+		e.t.Errorf("%s %s -> %d does not match openapi.yaml: %v\nbody: %s", req.Method, req.URL.Path, res.StatusCode, err, body)
+	}
+}
+
+func expectStatus(t *testing.T, r response, want int) {
+	t.Helper()
+	if r.status != want {
+		t.Fatalf("status = %d, want %d; body: %s", r.status, want, r.body)
+	}
+}
+
+// ---- helpers for common flows ----
+
+type tokenPair struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	ExpiresIn    int    `json:"expires_in"`
+}
+
+func (e *env) register(email string) {
+	e.t.Helper()
+	expectStatus(e.t, e.do(http.MethodPost, "/v1/auth/register", map[string]string{"email": email, "password": "s3cret-passw0rd"}), http.StatusCreated)
+}
+
+func (e *env) login(email string) tokenPair {
+	e.t.Helper()
+	r := e.do(http.MethodPost, "/v1/auth/login", map[string]string{"email": email, "password": "s3cret-passw0rd"})
+	expectStatus(e.t, r, http.StatusOK)
+	var p tokenPair
+	r.json(e.t, &p)
+	return p
+}
+
+// admin registers an account, promotes it with SQL (as `make promote-admin` does) and logs in.
+func (e *env) admin() string {
+	e.t.Helper()
+	e.register("admin@example.com")
+	if _, err := testDB.Pool.Exec(e.t.Context(), `UPDATE users SET role = 'admin' WHERE email = 'admin@example.com'`); err != nil {
+		e.t.Fatal(err)
+	}
+	return e.login("admin@example.com").AccessToken
+}
+
+type idBody struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
+func (e *env) createVenue(token string) string {
+	e.t.Helper()
+	r := e.do(http.MethodPost, "/v1/venues", map[string]string{"name": "Hoa Binh Theater", "address": "240 Ba Thang Hai"}, bearer(token))
+	expectStatus(e.t, r, http.StatusCreated)
+	var v idBody
+	r.json(e.t, &v)
+	return v.ID
+}
+
+func (e *env) createEvent(token, venueID string, startsIn time.Duration) string {
+	e.t.Helper()
+	start := t0.Add(startsIn)
+	r := e.do(http.MethodPost, "/v1/events", map[string]any{
+		"venue_id": venueID, "currency": "vnd", "name": "Rock Night",
+		"starts_at": start, "ends_at": start.Add(3 * time.Hour),
+	}, bearer(token))
+	expectStatus(e.t, r, http.StatusCreated)
+	var ev idBody
+	r.json(e.t, &ev)
+	return ev.ID
+}
+
+func seatRows(from, to int) map[string]any {
+	return map[string]any{"rows": []map[string]any{{"section": "A", "row": "1", "from": from, "to": to, "price": 500000}}}
+}

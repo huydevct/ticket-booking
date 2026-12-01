@@ -95,13 +95,33 @@ psql: ## Open psql shell to the local database
 # ---------------------------------------------------------------------------
 ##@ Development
 # ---------------------------------------------------------------------------
+SERVICE_ENV := services/$(SERVICE)/.env
+
 .PHONY: run
-run: ## Run a service API (make run SERVICE=booking)
-	go run ./services/$(SERVICE)/cmd/api
+run: ## Run a service API with services/<svc>/.env (make run SERVICE=booking)
+	@test -f $(SERVICE_ENV) || (echo "missing $(SERVICE_ENV) — run: cp $(SERVICE_ENV).example $(SERVICE_ENV)" && exit 1)
+	set -a && . ./$(SERVICE_ENV) && set +a && go run ./services/$(SERVICE)/cmd/api
+
+.PHONY: generate
+generate: $(BIN_DIR)/.sqlc-$(SQLC_VERSION) ## Generate code (sqlc) for a service
+	cd services/$(SERVICE) && $(SQLC) generate
+
+.PHONY: promote-admin
+promote-admin: ## Give a registered user the admin role (make promote-admin email=you@example.com)
+	@test -n "$(email)" || (echo "usage: make promote-admin email=<email>" && exit 1)
+	@# SQL goes through stdin because psql does not interpolate :'variables' in -c commands.
+	echo "UPDATE users SET role = 'admin', updated_at = now() WHERE email = lower(:'email') RETURNING email, role;" | \
+		docker compose exec -T postgres psql -U $(POSTGRES_USER) -d $(POSTGRES_DB) -v ON_ERROR_STOP=1 -v email="$(email)"
 
 .PHONY: build
-build: ## Build all modules
-	@for m in $(MODULES); do echo "==> build $$m"; (cd $$m && go build ./...); done
+build: ## Compile all modules (output discarded; see build-bin for binaries)
+	@for m in $(MODULES); do echo "==> build $$m"; (cd $$m && go build -o /dev/null ./...); done
+
+.PHONY: build-bin
+build-bin: ## Build a service binary into ./dist (make build-bin SERVICE=booking)
+	@mkdir -p dist
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/$(SERVICE)-api ./services/$(SERVICE)/cmd/api
+	@echo "built dist/$(SERVICE)-api"
 
 .PHONY: tidy
 tidy: ## go mod tidy for every module
@@ -116,15 +136,19 @@ lint: $(BIN_DIR)/.golangci-lint-$(GOLANGCI_LINT_VERSION) ## Run golangci-lint on
 	@for m in $(MODULES); do echo "==> lint $$m"; (cd $$m && $(GOLANGCI_LINT) run --config $(CURDIR)/.golangci.yml ./...); done
 
 .PHONY: test
-test: ## Run tests with race detector for every module
+test: ## Run all tests (unit + integration + e2e; needs Docker) with race detector
 	@for m in $(MODULES); do echo "==> test $$m"; (cd $$m && go test -race -count=1 ./...); done
+
+.PHONY: test-unit
+test-unit: ## Run unit tests only (-short skips tests that need Docker)
+	@for m in $(MODULES); do echo "==> test-unit $$m"; (cd $$m && go test -race -count=1 -short ./...); done
 
 .PHONY: cover
 cover: ## Run tests with coverage report (coverage/<module>.out)
 	@mkdir -p coverage
 	@for m in $(MODULES); do \
 		name=$$(basename $$m); echo "==> cover $$name"; \
-		(cd $$m && go test -race -count=1 -covermode=atomic -coverprofile=$(CURDIR)/coverage/$$name.out ./...); \
+		(cd $$m && go test -race -count=1 -covermode=atomic -coverpkg=./... -coverprofile=$(CURDIR)/coverage/$$name.out ./...); \
 		go tool cover -func=coverage/$$name.out | tail -1; \
 	done
 

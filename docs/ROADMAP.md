@@ -6,7 +6,7 @@
 >
 > Cách dùng: tick `[x]` khi xong. Mỗi phase chỉ coi là xong khi đạt **"Xong khi"** và tự trả lời được **"Tự hỏi"**. Mỗi quyết định kiến trúc quan trọng ghi 1 ADR trong `docs/adr/`.
 
-**Tiến độ:** Phase 0 ☐ · 1 ☐ · 2 ☐ · 3 ☐ · 4 ☐ · 5 ☐ · 6 ☐ · 7 ☐ · 8 ☐ · 9 ☐ · 10 ☐
+**Tiến độ:** Phase 0 ☐ · 1 ☑ · 2 ☐ · 3 ☐ · 4 ☐ · 5 ☐ · 6 ☐ · 7 ☐ · 8 ☐ · 9 ☐ · 10 ☐
 
 ---
 
@@ -156,36 +156,71 @@ make down       # tắt (giữ data) — `make nuke` để xoá luôn data
 ## Phase 1 — Booking core (middle) (~2–3 tuần)
 
 **HTTP & vận hành**
-- [ ] Server với timeouts (`ReadHeaderTimeout`, `ReadTimeout`, `WriteTimeout`, `IdleTimeout`)
-- [ ] Graceful shutdown (`signal.NotifyContext` + `Server.Shutdown`)
-- [ ] `/healthz` (liveness) và `/readyz` (readiness)
-- [ ] Config từ env, fail-fast khi thiếu
-- [ ] `slog` JSON log, request ID middleware, recover middleware
+- [x] Server với timeouts (`ReadHeaderTimeout`, `ReadTimeout`, `WriteTimeout`, `IdleTimeout`)
+- [x] Graceful shutdown (`signal.NotifyContext` + `Server.Shutdown`, readiness chuyển 503 trước, `HTTP_SHUTDOWN_DELAY`)
+- [x] `/healthz` (liveness) và `/readyz` (readiness — ping DB)
+- [x] Config từ env, fail-fast khi thiếu (`caarlos0/env`, `required,notEmpty`)
+- [x] `slog` JSON log (tự gắn `request_id`), request ID middleware, recover middleware
 
 **Domain & dữ liệu**
-- [ ] Domain: Venue, Event, Seat, Order (không import `pgx`/`net/http`)
-- [ ] Migration bằng goose, query bằng sqlc
-- [ ] Repository interface ở tầng app, implement ở adapter
-- [ ] Cursor (keyset) pagination
-- [ ] Error model chuẩn RFC 9457 (Problem Details) + validation
+- [x] Domain: Venue, Event, Seat, Order (không import `pgx`/`net/http`) — Order mới có model + state machine, lưu DB ở Phase 2
+- [x] Migration bằng goose, query bằng sqlc (`make generate`)
+- [x] Repository interface ở tầng app, implement ở adapter + `UnitOfWork` cho transaction
+- [x] Cursor (keyset) pagination cho venues và events
+- [x] Error model chuẩn RFC 9457 (Problem Details) + validation trả về đủ mọi field lỗi
 
 **Auth**
-- [ ] Đăng ký / đăng nhập, hash password **argon2id**
-- [ ] JWT access token ngắn hạn + refresh token có **rotation & phát hiện reuse**
-- [ ] Phân quyền `user` / `admin`
+- [x] Đăng ký / đăng nhập, hash password **argon2id** (chống dò email bằng timing)
+- [x] JWT access token ngắn hạn + refresh token có **rotation & phát hiện reuse**
+- [x] Phân quyền `user` / `admin` (kiểm tra ở tầng app; `make promote-admin`)
+
+**API docs**
+- [x] OpenAPI 3.0 viết tay (`services/booking/api/openapi.yaml`), Swagger UI tại `/docs`
+- [x] Contract test: e2e test kiểm tra mọi response khớp spec
 
 **Test**
-- [ ] Unit test domain (table-driven)
-- [ ] Integration test repository với testcontainers
-- [ ] `Clock` interface thay vì gọi thẳng `time.Now()`
-- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
+- [x] Unit test domain (table-driven)
+- [x] Integration test repository với testcontainers (Postgres 18 thật)
+- [x] E2E test toàn bộ API qua HTTP
+- [x] `Clock` interface thay vì gọi thẳng `time.Now()` (e2e dùng `clock.Manual` để test hết hạn token)
+- [x] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
 
-**Xong khi:** domain thuần Go, test xanh, API CRUD event/seat chạy được qua file `.http`.
+**Xong khi:** domain thuần Go, test xanh, API CRUD event/seat chạy được qua file `.http`. ✅ (`make check` xanh, coverage ~80%, `services/booking/api.http` chạy được với server thật)
 
 **Tự hỏi:**
-- `context` truyền từ đâu đến đâu? Vì sao không lưu context vào struct?
-- Refresh token bị lộ thì phát hiện và xử lý ra sao?
-- Vì sao keyset pagination tốt hơn OFFSET?
+
+- **`context` truyền từ đâu đến đâu? Vì sao không lưu context vào struct?**
+
+  > Trong project này: `http.Server` tạo context cho mỗi request → middleware gắn thêm `request_id` và `Principal` (`r.WithContext`) → handler truyền `r.Context()` xuống service ở tầng app → repository → pgx. Khi client ngắt kết nối hoặc server shutdown, context bị huỷ và **query đang chạy trong Postgres cũng bị huỷ theo**, không tốn tài nguyên cho người đã bỏ đi.
+  >
+  > Quy tắc: context là **tham số đầu tiên** của mọi hàm có I/O, đi theo **lời gọi** (call chain), không đi theo **đối tượng**.
+  >
+  > Không lưu context vào struct vì:
+  > - Context gắn với **một lần gọi** (một request), còn struct như `CatalogService` sống suốt vòng đời app và phục vụ hàng nghìn request song song. Lưu vào struct thì request này sẽ dùng nhầm deadline/cancel/giá trị của request khác.
+  > - Người gọi không còn kiểm soát được timeout/cancel cho từng lời gọi.
+  > - Ngoại lệ hợp lý duy nhất là struct đại diện cho đúng một thao tác ngắn hạn (ví dụ `http.Request` chứa context của chính nó).
+  >
+  > Lưu ý thêm (có trong code): `Readiness` dùng `context.WithTimeout(r.Context(), 2s)` để ping DB không treo probe; `main` dùng `context.Background()` cho `Shutdown` vì context của tín hiệu đã bị huỷ.
+
+- **Refresh token bị lộ thì phát hiện và xử lý ra sao?**
+
+  > Thiết kế ([ADR-0003](adr/0003-refresh-token-rotation.md)):
+  > 1. Refresh token là chuỗi ngẫu nhiên 256-bit; DB chỉ lưu **SHA-256** → lộ DB cũng không dùng được token.
+  > 2. Mỗi lần login tạo một **family** (phiên). Mỗi lần refresh: token cũ bị đánh dấu `revoked_at` + `replaced_by`, token mới cùng family được cấp (**rotation**).
+  > 3. **Phát hiện reuse:** nếu ai đó gửi lại một token **đã bị rotate**, nghĩa là có hai bên cùng giữ token đó (kẻ trộm và người dùng thật). Server không biết ai là ai, nên **thu hồi toàn bộ family** → cả hai phải đăng nhập lại. Kẻ trộm mất quyền truy cập ngay khi một trong hai bên refresh.
+  > 4. Hàng token bị khoá `SELECT ... FOR UPDATE` trong transaction để hai request refresh đồng thời không cùng "thắng".
+  > 5. Việc thu hồi được **commit trước** khi trả 401 (callback của transaction trả `nil`, lỗi trả sau) — nếu rollback thì thu hồi vô nghĩa.
+  > 6. Access token (JWT 15 phút) không thu hồi được → giới hạn thiệt hại bằng thời gian sống ngắn.
+  >
+  > Đánh đổi: client gửi refresh hai lần liên tiếp (mạng chập chờn, hai tab) sẽ bị đăng xuất. Có thể thêm "grace period" vài giây cho token vừa rotate nếu cần.
+
+- **Vì sao keyset pagination tốt hơn OFFSET?**
+
+  > - **Hiệu năng:** `OFFSET 100000` buộc Postgres đọc rồi bỏ 100.000 dòng → càng về sau càng chậm (O(n)). Keyset `WHERE (starts_at, id) > ($1, $2) ORDER BY starts_at, id LIMIT 21` nhảy thẳng tới vị trí qua index `events_status_starts_at_id_idx` → mọi trang nhanh như nhau.
+  > - **Đúng dữ liệu:** với OFFSET, nếu có dòng được thêm/xoá giữa hai lần gọi, client sẽ **thấy trùng hoặc bị sót** dòng. Keyset neo theo giá trị của dòng cuối nên ổn định.
+  > - **Tie-breaker:** nhiều event có thể trùng `starts_at`, nên phải sắp theo cặp `(starts_at, id)` — chỉ theo `starts_at` sẽ mất dữ liệu ở ranh giới trang (có test `TestEventKeysetPagination` cho đúng trường hợp này).
+  > - **Mẹo:** lấy `limit + 1` dòng để biết còn trang sau không, khỏi cần `COUNT(*)`.
+  > - **Đánh đổi:** không nhảy thẳng tới "trang 57" được, và cursor phải opaque (base64) để client không phụ thuộc cấu trúc bên trong.
 
 ---
 
