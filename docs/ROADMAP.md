@@ -17,7 +17,7 @@
  Cloudflare (DNS · TLS · WAF · DDoS) ─── Cloudflare Pages (frontend, tuỳ chọn)
   │  Cloudflare Tunnel (không mở port inbound)
   ▼
- ┌──────────── k3s cluster (Oracle Cloud Always Free, ARM64) ──────────┐
+ ┌──────────── k3s cluster (single node, máy nhà Ubuntu amd64) ────────┐
  │ cloudflared → Traefik (Gateway API)                                  │
  │   ├── booking-svc   REST public + gRPC   (event, seat, hold, order)  │
  │   ├── payment-svc   gRPC                 (wallet, ledger, mock bank) │
@@ -51,8 +51,8 @@ Bắt đầu bằng **modular monolith**, chỉ tách `payment` thành service r
 
 | Thành phần | Dịch vụ free |
 |---|---|
-| Compute | Oracle Cloud Always Free — Ampere A1 (tổng 4 OCPU / 24GB RAM / 200GB disk) |
-| Public ingress | Cloudflare Tunnel |
+| Compute | **Máy nhà** — Ubuntu 22.04, amd64, 12 core / 31GB RAM, k3s single node |
+| Public ingress | Cloudflare Tunnel (outbound-only, không cần IP tĩnh, không mở port router) |
 | DNS / TLS / WAF | Cloudflare Free |
 | Bảo vệ admin UI | Cloudflare Zero Trust Access |
 | Container registry | GHCR |
@@ -60,8 +60,13 @@ Bắt đầu bằng **modular monolith**, chỉ tách `payment` thành service r
 | Backup / IaC state | Cloudflare R2 |
 | Monitoring | Grafana Cloud Free |
 
-> ⚠️ Oracle: cần thẻ để verify · home region **không đổi được** · instance free idle có thể bị thu hồi · **đặt Budget Alert $1**. Hạn mức free có thể thay đổi — kiểm tra trang pricing.
-> Plan B ($0): k3s trên máy cũ ở nhà + Cloudflare Tunnel.
+> ⚠️ Chạy trên máy nhà — cần lưu ý:
+> - Máy tắt/sleep = prod down → tắt suspend, đặt BIOS "power on after power loss", k3s + cloudflared tự khởi động theo systemd.
+> - Máy vừa dev vừa chạy prod → giới hạn tài nguyên bằng ResourceQuota/LimitRange cho namespace prod và `--kube-reserved`/`--system-reserved` cho k3s.
+> - Disk đã dùng ~70% → đặt size PVC rõ ràng, bật image GC, theo dõi disk bằng alert.
+> - Single node = không có HA thật → **backup ra R2 là bắt buộc**, và phải tập restore.
+> - Không mở port nào trên router/firewall (`ufw default deny incoming`); mọi traffic public đi qua Tunnel.
+> - Hạn mức free của Cloudflare/Grafana Cloud có thể thay đổi — kiểm tra trang pricing.
 
 ## Cấu trúc repo
 
@@ -75,7 +80,7 @@ ticket-booking/
 ├── pkg/            # chỉ code dùng chung thật sự
 ├── proto/
 ├── deploy/{k8s/{base,overlays/{local,prod}},argocd}/
-├── infra/tofu/
+├── infra/tofu/     # Cloudflare: Tunnel, DNS, Access, R2 bucket
 ├── loadtest/
 ├── docs/{adr,runbooks}/
 ├── compose.yaml
@@ -236,7 +241,7 @@ ticket-booking/
 ## Phase 7 — Docker & Kubernetes local (~1–2 tuần)
 
 - [ ] Dockerfile multi-stage, `CGO_ENABLED=0`, distroless/static, **nonroot**, read-only FS
-- [ ] Build **multi-arch** (amd64 + arm64) bằng buildx
+- [ ] Build bằng buildx cho `linux/amd64` (multi-arch arm64 là tuỳ chọn — có ích nếu sau này chuyển sang cloud ARM)
 - [ ] Cluster local bằng **kind** + **Tilt** (hoặc Skaffold)
 - [ ] Kustomize `base` + `overlays/local`
 - [ ] Probes, requests/limits, HPA, PDB, **NetworkPolicy**, securityContext
@@ -264,7 +269,7 @@ ticket-booking/
 - [ ] Build image (không push) + **Trivy** scan
 
 **`release.yml` — merge vào `main`**
-- [ ] Build multi-arch, push GHCR, tag = **git SHA**
+- [ ] Build image `linux/amd64`, push GHCR, tag = **git SHA**
 - [ ] SBOM (syft)
 - [ ] Ký image bằng **cosign keyless** (GitHub OIDC)
 - [ ] Cập nhật image tag trong `deploy/k8s/overlays/prod` và commit
@@ -284,16 +289,24 @@ ticket-booking/
 
 ---
 
-## Phase 9 — Hạ tầng & CD lên cloud (~2 tuần)
+## Phase 9 — Hạ tầng & CD lên k3s máy nhà (~2 tuần)
 
-**IaC**
-- [ ] OpenTofu: VCN/subnet/security list + 2 VM A1 trên OCI
-- [ ] OpenTofu: Cloudflare Tunnel, DNS records, Access policy
+**Chuẩn bị máy host**
+- [ ] Tắt suspend/hibernate, cấu hình tự bật lại sau mất điện
+- [ ] `ufw`: deny incoming mặc định, chỉ cho SSH từ LAN (nếu cần)
+- [ ] Kiểm tra xung đột port 80/443/6443 với Docker/dịch vụ đang chạy
+
+**IaC (OpenTofu — chỉ phần Cloudflare)**
+- [ ] Cloudflare Tunnel + DNS records (`api`, `ws`, `argocd`, `grafana`…)
+- [ ] Cloudflare Access policy cho trang admin
+- [ ] R2 bucket cho backup
 - [ ] State backend trên R2
 
 **Cluster**
-- [ ] Cài k3s (1 server + 1 agent), API server **không** public
-- [ ] Truy cập cluster qua SSH tunnel hoặc Tailscale
+- [ ] Cài k3s single node; tìm hiểu cờ `--disable servicelb`, `--write-kubeconfig-mode`, `--kube-reserved`/`--system-reserved`
+- [ ] API server chỉ nghe localhost/LAN, **không** public
+- [ ] Tách namespace: `infra`, `prod` (+ `staging` nếu muốn) với ResourceQuota/LimitRange
+- [ ] Phân biệt rõ kubeconfig của k3s và kind (`kubectl config get-contexts`), tránh apply nhầm cluster
 - [ ] Bootstrap **Argo CD**, app-of-apps cho hạ tầng
 - [ ] `ApplicationSet` cho các service trong `deploy/`
 - [ ] **Sealed Secrets** (hoặc SOPS + age)
@@ -311,8 +324,9 @@ ticket-booking/
 **Xong khi:** merge PR → vài phút sau prod tự cập nhật, không thao tác tay; đã restore DB thành công 1 lần.
 
 **Tự hỏi:**
-- Nếu VM server k3s chết, khôi phục cluster thế nào?
-- Secret nằm ở đâu, ai giải mã được?
+- Nếu ổ cứng máy nhà hỏng, dựng lại toàn bộ hệ thống từ Git + R2 mất bao lâu? (đo thật)
+- Secret nằm ở đâu, ai giải mã được? Mất private key của Sealed Secrets thì sao?
+- Vì sao Tunnel an toàn hơn port-forward trên router?
 
 ---
 
@@ -330,7 +344,8 @@ ticket-booking/
 
 ## Bẫy hay gặp
 
-- Image chỉ build amd64 → `exec format error` trên node ARM
+- `kubectl apply` nhầm context (kind vs k3s) → luôn kiểm tra `kubectl config current-context`
+- Dev nặng (build, IDE, kind) làm chậm prod chạy cùng máy → đặt limits cho namespace prod
 - `time.Now()` trong domain → không test được
 - Gọi network (bank) bên trong DB transaction → giữ lock lâu
 - Goroutine không lắng nghe `ctx.Done()` → leak
