@@ -19,6 +19,7 @@ import (
 type Options struct {
 	Auth        *app.AuthService
 	Catalog     *app.CatalogService
+	Orders      *app.OrderService
 	Verifier    TokenVerifier
 	Readiness   *Readiness
 	Clock       app.Clock
@@ -64,6 +65,12 @@ func New(o Options) http.Handler {
 	mux.Handle("POST /v1/events/{id}/cancel", h.api(h.cancelEvent))
 	mux.Handle("POST /v1/events/{id}/seats", h.api(h.addSeats))
 	mux.Handle("GET /v1/events/{id}/seats", h.api(h.listSeats))
+
+	// Orders (seat holds).
+	mux.Handle("POST /v1/orders", h.api(h.placeOrder))
+	mux.Handle("GET /v1/orders/{id}", h.api(h.getOrder))
+	mux.Handle("POST /v1/orders/{id}/confirm", h.api(h.confirmOrder))
+	mux.Handle("POST /v1/orders/{id}/cancel", h.api(h.cancelOrder))
 
 	// Outermost first: every request gets an ID, is logged, and panics are recovered.
 	var root http.Handler = mux
@@ -400,7 +407,7 @@ func (h *handler) addSeats(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusCreated, toSeatsResponse(id, seats))
+	writeJSON(w, http.StatusCreated, toSeatsResponse(id, seats, h.Clock.Now()))
 	return nil
 }
 
@@ -413,6 +420,57 @@ func (h *handler) listSeats(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, toSeatsResponse(id, seats))
+	writeJSON(w, http.StatusOK, toSeatsResponse(id, seats, h.Clock.Now()))
+	return nil
+}
+
+// ---- orders ----
+
+func (h *handler) placeOrder(w http.ResponseWriter, r *http.Request) error {
+	var req placeOrderRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		return err
+	}
+	o, replayed, err := h.Orders.PlaceOrder(r.Context(), principalFrom(r.Context()), app.PlaceOrderInput{
+		EventID:        req.EventID,
+		SeatIDs:        req.SeatIDs,
+		IdempotencyKey: r.Header.Get("Idempotency-Key"),
+	})
+	if err != nil {
+		return err
+	}
+	if replayed {
+		// Same status and body as the first response; the header tells the client it is a replay.
+		w.Header().Set("Idempotent-Replayed", "true")
+	}
+	w.Header().Set("Location", "/v1/orders/"+o.ID.String())
+	writeJSON(w, http.StatusCreated, toOrderResponse(o))
+	return nil
+}
+
+func (h *handler) getOrder(w http.ResponseWriter, r *http.Request) error {
+	return h.orderAction(w, r, h.Orders.GetOrder)
+}
+
+func (h *handler) confirmOrder(w http.ResponseWriter, r *http.Request) error {
+	return h.orderAction(w, r, h.Orders.ConfirmOrder)
+}
+
+func (h *handler) cancelOrder(w http.ResponseWriter, r *http.Request) error {
+	return h.orderAction(w, r, h.Orders.CancelOrder)
+}
+
+func (h *handler) orderAction(w http.ResponseWriter, r *http.Request,
+	action func(context.Context, app.Principal, uuid.UUID) (domain.Order, error),
+) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	o, err := action(r.Context(), principalFrom(r.Context()), id)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, toOrderResponse(o))
 	return nil
 }

@@ -52,6 +52,14 @@ make run          # booking API on http://localhost:8000 (loads services/booking
 
 Stop with `Ctrl+C` — the server shuts down gracefully (in-flight requests finish). Press `Ctrl+C` twice to force quit.
 
+### Running the worker
+
+Expired seat holds are cleaned up by a separate process (correctness does not depend on it — expired holds can be taken over anyway):
+
+```bash
+make run-worker   # expires pending orders past their hold time every 5 s
+```
+
 ### Trying the API
 
 1. Open [`services/booking/api.http`](../services/booking/api.http) in VS Code (REST Client extension) or use Swagger UI.
@@ -60,6 +68,7 @@ Stop with `Ctrl+C` — the server shuts down gracefully (in-flight requests fini
    make promote-admin email=admin@example.com
    ```
 3. Log in (again) to get a token that carries the admin role, then create a venue, an event, seats, and publish.
+4. Register a second (regular) user, log in, and place an order with `POST /v1/orders` (send an `Idempotency-Key` header), then confirm or cancel it.
 
 Swagger UI: click **Authorize** and paste the `access_token` from the login response.
 
@@ -84,7 +93,9 @@ make fmt         # auto-format (gofumpt + goimports)
 make check       # lint + test — same as CI
 ```
 
-Integration and e2e tests start their own PostgreSQL container (testcontainers); they do **not** touch the database from `make up`.
+Integration and e2e tests start their own PostgreSQL and Valkey containers (testcontainers); they do **not** touch the databases from `make up`.
+
+Load tests (`make loadtest`) are different: they run against the `make up` database and **wipe it** — see [development.md › Load testing](development.md#load-testing).
 
 Running a subset (from inside the module directory):
 
@@ -121,6 +132,10 @@ make clean   # remove coverage/, dist/
 | `relation "users" does not exist` | Schema not created → `make migrate-up` |
 | `Bind for 0.0.0.0:<port> failed: port is already allocated` | The port is in use → change it in `.env` / `services/booking/.env` and restart |
 | 403 `admin role required` right after `make promote-admin` | The role is inside the access token — log in again |
+| `400 Idempotency-Key: header is required` | Add an `Idempotency-Key` header to `POST /v1/orders` |
+| `422 Idempotency-Key was already used with a different request` | Use a new key for a new purchase attempt; reuse a key only to retry the same request |
+| `HOLD_STRATEGY=redis requires VALKEY_URL` / `ping valkey: … refused` | Set `VALKEY_URL` in `services/booking/.env` and make sure `make up` is running |
+| Data gone after `make loadtest` | Expected — the load test wipes the local DB. Recreate data via the API |
 | Tests fail with `Cannot connect to the Docker daemon` | Start Docker, or run `make test-unit` |
 | `go: command not found` when running `make` | Go is not on your shell's `PATH` |
 | `permission denied ... docker.sock` | `sudo usermod -aG docker $USER`, then log in again |

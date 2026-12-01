@@ -31,7 +31,11 @@ The spec is the source of truth. End-to-end tests validate every real response a
 | POST | `/v1/events/{id}/publish` | admin | Publish a draft (needs ≥ 1 seat, not started) |
 | POST | `/v1/events/{id}/cancel` | admin | Cancel an event |
 | POST | `/v1/events/{id}/seats` | admin | Add seats to a draft event (row ranges, ≤ 5000/request) |
-| GET | `/v1/events/{id}/seats` | optional | Seat map |
+| GET | `/v1/events/{id}/seats` | optional | Seat map (expired holds are shown as `available`) |
+| POST | `/v1/orders` | user | Place an order: hold seats for 10 minutes (`Idempotency-Key` required) |
+| GET | `/v1/orders/{id}` | owner/admin | Get an order |
+| POST | `/v1/orders/{id}/confirm` | owner/admin | Pay for a pending order (simulated until the payment service exists) |
+| POST | `/v1/orders/{id}/cancel` | owner/admin | Cancel a pending order, releasing its seats |
 
 ## Authentication
 
@@ -70,10 +74,48 @@ Every error uses [RFC 9457 Problem Details](https://www.rfc-editor.org/rfc/rfc94
 | 401 | Missing/invalid/expired token, wrong credentials (`WWW-Authenticate: Bearer` is set) |
 | 403 | Authenticated but missing the admin role |
 | 404 | Resource does not exist **or is not visible to you** (e.g. a draft event for non-admins) |
-| 409 | Valid request that conflicts with current state (duplicate email, editing a published event, …) |
+| 409 | Valid request that conflicts with current state (duplicate email, editing a published event, seat already taken, …) |
+| 422 | Well-formed but unusable — `Idempotency-Key` reused with a different request |
 | 500 | Unexpected error; details are only in the server log, look it up by `request_id` |
 
 Request bodies are limited to 1 MiB and must be a single JSON object.
+
+## Orders and seat holds
+
+Buying is a two-step flow:
+
+1. **Place an order** — `POST /v1/orders` with `{"event_id": "...", "seat_ids": ["...", "..."]}` (1–10 seats of one published event).
+   The seats are **held** for you until `expires_at` (10 minutes) and the order is `pending`. Either every seat is held or none:
+   if any seat is taken you get `409` naming the unavailable seats, and nothing is held.
+2. **Confirm** — `POST /v1/orders/{id}/confirm` before `expires_at`. The order becomes `confirmed` and its seats `sold`.
+   Until the payment service exists (Phase 3) this is a simulated, always-successful payment.
+
+Or **cancel** (`POST /v1/orders/{id}/cancel`) to release the seats immediately. A pending order that is not confirmed in time
+becomes `expired` and its seats return to sale.
+
+```
+pending ──confirm──▶ confirmed
+   ├────cancel────▶ cancelled
+   └────(expires)─▶ expired
+```
+
+### Idempotency
+
+`POST /v1/orders` requires an `Idempotency-Key` header (any unique string ≤ 255 chars, e.g. a UUID generated per purchase attempt).
+Retry with the **same key** after a timeout or network error:
+
+| Retry with the same key and… | Result |
+|---|---|
+| the same `event_id` and seats (in any order) | `201` with the original order and `Idempotent-Replayed: true` |
+| a different request | `422` |
+
+Keys are scoped to your account. A request that failed (e.g. `409`) is not remembered, so retrying it with the same key tries again.
+Design: [ADR-0006](adr/0006-idempotency-in-orders-table.md).
+
+### Seat map statuses
+
+`GET /v1/events/{id}/seats` reports `available`, `held` or `sold`. A hold whose time has passed is shown as `available` — it can be
+taken by the next buyer right away, even before the background worker cleans it up.
 
 ## Pagination
 

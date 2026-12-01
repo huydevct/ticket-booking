@@ -6,7 +6,7 @@
 >
 > Cách dùng: tick `[x]` khi xong. Mỗi phase chỉ coi là xong khi đạt **"Xong khi"** và tự trả lời được **"Tự hỏi"**. Mỗi quyết định kiến trúc quan trọng ghi 1 ADR trong `docs/adr/`.
 
-**Tiến độ:** Phase 0 ☐ · 1 ☑ · 2 ☐ · 3 ☐ · 4 ☐ · 5 ☐ · 6 ☐ · 7 ☐ · 8 ☐ · 9 ☐ · 10 ☐
+**Tiến độ:** Phase 0 ☐ · 1 ☑ · 2 ☑ · 3 ☐ · 4 ☐ · 5 ☐ · 6 ☐ · 7 ☐ · 8 ☐ · 9 ☐ · 10 ☐
 
 ---
 
@@ -226,23 +226,44 @@ make down       # tắt (giữ data) — `make nuke` để xoá luôn data
 
 ## Phase 2 — Tranh chấp ghế ⭐ (~2 tuần)
 
-- [ ] API giữ ghế (hold) có TTL 10 phút
-- [ ] Cách 1: conditional update (`UPDATE ... WHERE status='available'`) + kiểm tra rows affected
-- [ ] Cách 2: pessimistic lock `SELECT ... FOR UPDATE` (tìm hiểu `SKIP LOCKED`)
-- [ ] Cách 3: Redis lock `SET NX PX` + Lua release + **fencing token**
-- [ ] Worker giải phóng hold hết hạn (an toàn khi chạy nhiều replica)
-- [ ] Middleware **Idempotency-Key** cho `POST /orders`
-- [ ] Script k6: 5.000 VU tranh 100 ghế
-- [ ] Kiểm chứng **0 ghế bán trùng** bằng query đối chiếu
-- [ ] ADR so sánh 3 cách kèm số liệu (p95/p99, throughput, tỉ lệ conflict)
-- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
+- [x] API giữ ghế (hold) có TTL 10 phút — `POST /v1/orders` tạo order `pending` giữ ghế; `confirm` (thanh toán giả lập) / `cancel`
+- [x] Cách 1: conditional update (`UPDATE ... WHERE status='available' ... RETURNING`) + kiểm tra số dòng
+- [x] Cách 2: pessimistic lock `SELECT ... ORDER BY id FOR UPDATE` (`SKIP LOCKED` dùng cho worker)
+- [x] Cách 3: Redis lock (Lua: khoá nhiều ghế tất-cả-hoặc-không, `SET … PX`) + Lua release theo owner + **fencing token** ghi vào DB
+- [x] Worker giải phóng hold hết hạn (`cmd/worker`, `FOR UPDATE SKIP LOCKED`, an toàn khi chạy nhiều replica) + thu hồi lười (lazy reclaim)
+- [x] **Idempotency-Key** cho `POST /v1/orders` — lưu trong bảng `orders`, cùng transaction ([ADR-0006](adr/0006-idempotency-in-orders-table.md))
+- [x] Script k6: 5.000 VU tranh 100 ghế (`make loadtest strategy=…`)
+- [x] Kiểm chứng **0 ghế bán trùng** bằng query đối chiếu (`loadtest/verify.sql`) + constraint trong DB + test e2e cho cả 3 chiến lược
+- [x] ADR so sánh 3 cách kèm số liệu (p95/p99, throughput, tỉ lệ conflict) — [ADR-0005](adr/0005-seat-hold-strategy.md)
+- [x] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
 
-**Xong khi:** có ADR + số liệu thật, chọn được 1 cách mặc định và giải thích được vì sao.
+**Xong khi:** có ADR + số liệu thật, chọn được 1 cách mặc định và giải thích được vì sao. ✅ Mặc định `conditional`; 3 chiến lược × 3 lần chạy với 5.000 người/100 ghế: 0 bán trùng, 0 lỗi 5xx; redis nhanh nhất khi tranh chấp cao (p99 ~400 ms so với ~580 ms), nhưng thêm hạ tầng.
 
 **Tự hỏi:**
-- Isolation level mặc định của Postgres? Write skew là gì?
-- Vì sao Redlock bị chỉ trích? Fencing token giải quyết gì?
-- Worker hết hạn hold chết giữa chừng thì sao?
+
+- **Isolation level mặc định của Postgres? Write skew là gì?**
+
+  > Mặc định là **READ COMMITTED**: mỗi câu lệnh nhìn thấy dữ liệu đã commit tại thời điểm câu lệnh đó bắt đầu (không phải lúc transaction bắt đầu).
+  > Điểm quan trọng cho bài toán ghế: với `UPDATE`/`DELETE`/`SELECT … FOR UPDATE`, nếu hàng đang bị transaction khác sửa, Postgres **chờ** transaction đó kết thúc rồi **đánh giá lại `WHERE` trên phiên bản mới** của hàng (EvalPlanQual). Nhờ vậy `UPDATE seats … WHERE status='available'` an toàn: người đến sau thấy ghế đã `held` và cập nhật 0 hàng.
+  >
+  > **Write skew** là bất thường khi hai transaction cùng **đọc** một tập dữ liệu, mỗi bên kiểm tra điều kiện và **ghi vào hàng khác nhau**, nên không ai chặn ai, nhưng kết quả chung vi phạm luật. Ví dụ kinh điển: luật "phải còn ít nhất 1 bác sĩ trực"; hai bác sĩ cùng đọc thấy có 2 người trực, mỗi người tự xin nghỉ (sửa hàng của chính mình) → không còn ai trực.
+  > Trong vé: luật "mỗi người tối đa 4 vé/sự kiện" nếu kiểm tra bằng `SELECT count(*)` rồi `INSERT` order mới — hai request song song của cùng một người đều đếm được 3 và cùng thêm → 5 vé. READ COMMITTED **và cả REPEATABLE READ** (snapshot isolation) đều không chặn được write skew; chỉ **SERIALIZABLE** (SSI) phát hiện được (lỗi `40001`, client phải retry), hoặc phải tự khoá một hàng chung (ví dụ `SELECT … FROM users WHERE id=$1 FOR UPDATE`), hoặc biến luật thành constraint.
+  > Thiết kế hiện tại tránh write skew cho ghế vì mọi bên cùng **ghi vào chính hàng ghế** (xung đột ghi thật sự, không phải chỉ đọc), và mỗi ghế chỉ có một cột `order_id`.
+
+- **Vì sao Redlock bị chỉ trích? Fencing token giải quyết gì?**
+
+  > Redlock (khoá trên đa số N node Redis độc lập) bị Martin Kleppmann phân tích ("How to do distributed locking", 2016) vì nó dựa vào **giả định thời gian**: thời gian sống của khoá (TTL) giả định rằng client không bị dừng lâu và đồng hồ các node không lệch nhiều. Thực tế client có thể bị **GC pause, swap, mạng chậm** lâu hơn TTL: khoá hết hạn, client khác lấy khoá, rồi client cũ "tỉnh lại" và vẫn tin mình giữ khoá → **hai bên cùng ghi**. Redlock không có cách nào ngăn client cũ ghi vào storage. Ngoài ra đồng hồ nhảy (NTP) trên node Redis có thể làm khoá hết hạn sớm. Kết luận của bài: nếu khoá chỉ để **tránh làm việc trùng** (efficiency) thì một Redis đơn là đủ; nếu khoá để **đảm bảo đúng** (correctness) thì cần fencing hoặc một hệ thống đồng thuận thật (ZooKeeper/etcd).
+  >
+  > **Fencing token**: mỗi lần lấy khoá thành công nhận một số **tăng dần** (`INCR`). Mọi lần ghi vào storage mang token theo, và **storage từ chối** token nhỏ hơn token lớn nhất nó đã thấy. Client cũ (token 33) tỉnh lại sau khi client mới (token 34) đã ghi → lần ghi của token 33 bị từ chối. Trong project: cột `seats.fence_token`, câu `UPDATE … WHERE fence_token < $fence` — có test `TestMarkHeldFencing`. Tính đúng chuyển từ "khoá" sang **storage**, nên TTL chỉ còn quyết định hiệu năng, không quyết định đúng/sai.
+
+- **Worker hết hạn hold chết giữa chừng thì sao?**
+
+  > Không mất tính đúng, chỉ chậm dọn dẹp:
+  > 1. **Mỗi batch là một transaction**: worker chết giữa batch → Postgres rollback (kết nối đứt), các order trong batch vẫn `pending` và được batch sau (hoặc replica khác) xử lý lại. Không có trạng thái nửa vời.
+  > 2. **Khoá hàng tự nhả** khi transaction kết thúc/kết nối đứt, nên không có khoá "mồ côi" như khoá Redis.
+  > 3. **Nhiều replica**: `FOR UPDATE SKIP LOCKED` cho mỗi worker một tập order khác nhau, không chờ nhau; có test `TestExpiryWorkersDoNotOverlap` chạy 4 worker song song.
+  > 4. **Thu hồi lười**: ngay cả khi *không có* worker nào chạy, ghế có `held_until` đã qua vẫn **giữ được bởi người khác** (điều kiện trong `HoldSeatsConditional` / `Seat.IsHoldable`), và order cũ không thể `confirm` vì đã quá hạn. Worker chỉ còn nhiệm vụ đổi trạng thái order sang `expired` và trả ghế chưa ai lấy.
+  > 5. Thao tác của worker là **idempotent**: chạy lại trên order đã `expired` thì không làm gì (query chỉ lấy `pending`), và chỉ trả những ghế **vẫn trỏ về order đó** (`WHERE order_id = $1 AND status = 'held'`), không đụng ghế đã bị người khác giữ lại.
 
 ---
 

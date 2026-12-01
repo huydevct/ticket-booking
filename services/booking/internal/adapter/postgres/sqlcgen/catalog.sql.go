@@ -213,7 +213,7 @@ func (q *Queries) ListEvents(ctx context.Context, arg ListEventsParams) ([]Event
 }
 
 const listSeatsByEvent = `-- name: ListSeatsByEvent :many
-SELECT id, event_id, section, row_label, number, price_amount, status, created_at FROM seats
+SELECT id, event_id, section, row_label, number, price_amount, status, created_at, order_id, held_until, fence_token FROM seats
 WHERE event_id = $1
 ORDER BY section, row_label, number
 `
@@ -236,6 +236,9 @@ func (q *Queries) ListSeatsByEvent(ctx context.Context, eventID uuid.UUID) ([]Se
 			&i.PriceAmount,
 			&i.Status,
 			&i.CreatedAt,
+			&i.OrderID,
+			&i.HeldUntil,
+			&i.FenceToken,
 		); err != nil {
 			return nil, err
 		}

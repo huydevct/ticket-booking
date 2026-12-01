@@ -2,6 +2,7 @@
 /bin/
 /dist/
 /coverage/
+/loadtest/results/
 *.test
 *.out
 *.prof

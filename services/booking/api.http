@@ -88,3 +88,27 @@ POST {{base}}/v1/auth/logout
 Content-Type: application/json
 
 { "refresh_token": "{{refresh}}" }
+
+### ---------------------------------------------------------------------------
+### Orders (log in as a regular user first; seats must belong to a published event)
+
+### Place an order — holds the seats for 10 minutes. Send it twice: the second answer is a replay.
+# @name order
+POST {{base}}/v1/orders
+Authorization: Bearer {{token}}
+Content-Type: application/json
+Idempotency-Key: order-demo-1
+
+{ "event_id": "{{eventId}}", "seat_ids": ["<seat-id-from-the-seat-map>"] }
+
+### Get the order
+GET {{base}}/v1/orders/{{order.response.body.id}}
+Authorization: Bearer {{token}}
+
+### Confirm (simulated payment) — seats become sold
+POST {{base}}/v1/orders/{{order.response.body.id}}/confirm
+Authorization: Bearer {{token}}
+
+### Cancel — seats become available again
+POST {{base}}/v1/orders/{{order.response.body.id}}/cancel
+Authorization: Bearer {{token}}

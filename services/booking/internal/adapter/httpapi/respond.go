@@ -37,6 +37,7 @@ var kindStatus = map[domain.ErrorKind]int{
 	domain.KindConflict:        http.StatusConflict,
 	domain.KindUnauthenticated: http.StatusUnauthorized,
 	domain.KindForbidden:       http.StatusForbidden,
+	domain.KindUnprocessable:   http.StatusUnprocessableEntity,
 }
 
 // writeError maps err to a problem response. Domain errors expose their (client-safe) message;

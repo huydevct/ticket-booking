@@ -3,15 +3,19 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/authn"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/httpapi"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/postgres"
+	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/valkey"
 	"github.com/huydevct/ticket-booking/services/booking/internal/app"
 	"github.com/huydevct/ticket-booking/services/booking/internal/config"
 	"github.com/huydevct/ticket-booking/services/booking/internal/platform/clock"
@@ -21,6 +25,7 @@ import (
 type Deps struct {
 	Config         config.Config
 	Pool           *pgxpool.Pool
+	Valkey         *redis.Client // nil when VALKEY_URL is not set
 	Clock          clock.Clock
 	Logger         *slog.Logger
 	PasswordParams authn.Argon2idParams
@@ -30,6 +35,8 @@ type Deps struct {
 type Server struct {
 	Handler   http.Handler
 	Readiness *httpapi.Readiness
+	Orders    *app.OrderService
+	Expirer   *app.OrderExpirer
 }
 
 // New assembles the application.
@@ -50,15 +57,47 @@ func New(d Deps) (*Server, error) {
 		return nil, fmt.Errorf("create auth service: %w", err)
 	}
 
-	readiness := httpapi.NewReadiness(d.Pool.Ping, d.Logger)
+	orderCfg := app.OrderServiceConfig{HoldTTL: d.Config.Orders.HoldTTL}
+	switch d.Config.Orders.HoldStrategy {
+	case app.StrategyConditional:
+		orderCfg.Holder = app.ConditionalHolder{}
+	case app.StrategyPessimistic:
+		orderCfg.Holder = app.PessimisticHolder{}
+	case app.StrategyRedis:
+		if d.Valkey == nil {
+			return nil, errors.New("hold strategy redis needs a Valkey client")
+		}
+		orderCfg.Holder = app.RedisHolder{}
+		orderCfg.Locker = valkey.NewSeatLocker(d.Valkey, d.Config.Orders.SeatLockTTL, d.Logger)
+	default:
+		return nil, fmt.Errorf("unknown hold strategy %q", d.Config.Orders.HoldStrategy)
+	}
+	orders, err := app.NewOrderService(repos, store, d.Clock, d.Logger, orderCfg)
+	if err != nil {
+		return nil, err
+	}
+
+	readiness := httpapi.NewReadiness(func(ctx context.Context) error {
+		if err := d.Pool.Ping(ctx); err != nil {
+			return fmt.Errorf("postgres: %w", err)
+		}
+		if d.Valkey != nil {
+			if err := d.Valkey.Ping(ctx).Err(); err != nil {
+				return fmt.Errorf("valkey: %w", err)
+			}
+		}
+		return nil
+	}, d.Logger)
+
 	handler := httpapi.New(httpapi.Options{
 		Auth:        authSvc,
 		Catalog:     app.NewCatalogService(repos, store, d.Clock),
+		Orders:      orders,
 		Verifier:    tokens,
 		Readiness:   readiness,
 		Clock:       d.Clock,
 		Logger:      d.Logger,
 		DocsEnabled: d.Config.DocsEnabled,
 	})
-	return &Server{Handler: handler, Readiness: readiness}, nil
+	return &Server{Handler: handler, Readiness: readiness, Orders: orders, Expirer: app.NewOrderExpirer(store, d.Clock)}, nil
 }

@@ -58,6 +58,7 @@ func newRepos(q *sqlcgen.Queries) app.Repositories {
 		Venues:        venueRepo{q},
 		Events:        eventRepo{q},
 		Seats:         seatRepo{q},
+		Orders:        orderRepo{q},
 	}
 }
 
@@ -65,6 +66,9 @@ func newRepos(q *sqlcgen.Queries) app.Repositories {
 const (
 	pgUniqueViolation     = "23505"
 	pgForeignKeyViolation = "23503"
+	pgDeadlockDetected    = "40P01"
+	pgSerializationFail   = "40001"
+	pgLockNotAvailable    = "55P03"
 )
 
 // conflictMessages maps unique constraint names to client-safe messages.
@@ -85,12 +89,18 @@ func mapErr(err error, resource string) error {
 	if errors.As(err, &pgErr) {
 		switch pgErr.Code {
 		case pgUniqueViolation:
+			if pgErr.ConstraintName == "orders_user_idempotency_key" {
+				return app.ErrIdempotencyKeyUsed
+			}
 			if msg, ok := conflictMessages[pgErr.ConstraintName]; ok {
 				return domain.Conflict(msg)
 			}
 			return domain.Conflict(resource + " already exists")
 		case pgForeignKeyViolation:
 			return domain.Conflict(resource + " references a missing or in-use resource")
+		case pgDeadlockDetected, pgSerializationFail, pgLockNotAvailable:
+			// Postgres aborted our transaction to resolve contention; the client can simply retry.
+			return domain.Conflict("the request conflicted with a concurrent one; please retry")
 		}
 	}
 	return fmt.Errorf("%s: %w", resource, err)

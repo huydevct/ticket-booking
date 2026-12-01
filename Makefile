@@ -178,6 +178,24 @@ migrate-create: $(BIN_DIR)/.goose-$(GOOSE_VERSION) ## Create a SQL migration (ma
 	$(GOOSE_ENV) $(GOOSE) -s create $(name) sql
 
 # ---------------------------------------------------------------------------
+##@ Load testing (k6 in Docker) — WIPES the local database
+# ---------------------------------------------------------------------------
+strategy ?= conditional
+
+.PHONY: loadtest
+loadtest: build-bin ## Seat contention test: make loadtest strategy=conditional|pessimistic|redis [USERS=5000 SEATS=100]
+	./loadtest/run.sh $(strategy)
+
+.PHONY: loadtest-all
+loadtest-all: build-bin ## Run the seat contention test for all three strategies
+	@for s in conditional pessimistic redis; do ./loadtest/run.sh $$s; done
+
+.PHONY: run-worker
+run-worker: ## Run the background worker with services/<svc>/.env
+	@test -f $(SERVICE_ENV) || (echo "missing $(SERVICE_ENV) — run: cp $(SERVICE_ENV).example $(SERVICE_ENV)" && exit 1)
+	set -a && . ./$(SERVICE_ENV) && set +a && go run ./services/$(SERVICE)/cmd/worker
+
+# ---------------------------------------------------------------------------
 ##@ Cleanup
 # ---------------------------------------------------------------------------
 .PHONY: clean

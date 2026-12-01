@@ -225,3 +225,69 @@ func TestUnitOfWorkRollsBack(t *testing.T) {
 		t.Errorf("transaction was not rolled back: %d events", len(events))
 	}
 }
+
+// TestMarkHeldFencing: a writer holding an older fencing token must not overwrite a hold written
+// with a newer token (its distributed lock expired and someone else took over).
+func TestMarkHeldFencing(t *testing.T) {
+	_, repos := newStore(t)
+	ctx := t.Context()
+	e := mustEvent(t, repos, mustVenue(t, repos).ID, t0.Add(24*time.Hour))
+	seats, _ := domain.NewSeats(e.ID, []domain.SeatRow{{Section: "A", Row: "1", FromNumber: 1, ToNumber: 1}}, uuid.New, t0)
+	if err := repos.Seats.CreateMany(ctx, seats); err != nil {
+		t.Fatal(err)
+	}
+	u := domain.NewUser(uuid.New(), "f@example.com", "hash", t0)
+	if err := repos.Users.Create(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	newOrder := func(key string) uuid.UUID {
+		o := domain.Order{
+			ID: uuid.New(), UserID: u.ID, EventID: e.ID, Status: domain.OrderPending, Currency: "VND",
+			ExpiresAt: t0.Add(time.Hour), IdempotencyKey: key, RequestHash: []byte(key), CreatedAt: t0, UpdatedAt: t0,
+		}
+		if err := repos.Orders.Create(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+		return o.ID
+	}
+	req := func(order uuid.UUID, fence int64) app.HoldRequest {
+		return app.HoldRequest{EventID: e.ID, OrderID: order, SeatIDs: []uuid.UUID{seats[0].ID}, HeldUntil: t0.Add(time.Hour), Now: t0, Fence: fence}
+	}
+
+	newer := newOrder("newer")
+	if got, err := repos.Seats.MarkHeld(ctx, req(newer, 7)); err != nil || len(got) != 1 {
+		t.Fatalf("MarkHeld(fence 7) = %v, %v", got, err)
+	}
+	stale := newOrder("stale")
+	if got, err := repos.Seats.MarkHeld(ctx, req(stale, 5)); err != nil || len(got) != 0 {
+		t.Fatalf("stale token must not write: %v, %v", got, err)
+	}
+	current, _ := repos.Seats.GetByIDs(ctx, e.ID, []uuid.UUID{seats[0].ID})
+	if current[0].OrderID == nil || *current[0].OrderID != newer {
+		t.Errorf("seat must still belong to the newer order, got %v", current[0].OrderID)
+	}
+
+	// Without fencing (fence 0) the write is unconditional — used by the pessimistic strategy under row lock.
+	if got, err := repos.Seats.MarkHeld(ctx, req(stale, 0)); err != nil || len(got) != 1 {
+		t.Errorf("MarkHeld(fence 0) = %v, %v", got, err)
+	}
+}
+
+func TestSeatConsistencyConstraints(t *testing.T) {
+	_, repos := newStore(t)
+	ctx := t.Context()
+	e := mustEvent(t, repos, mustVenue(t, repos).ID, t0.Add(24*time.Hour))
+	seats, _ := domain.NewSeats(e.ID, []domain.SeatRow{{Section: "A", Row: "1", FromNumber: 1, ToNumber: 1}}, uuid.New, t0)
+	if err := repos.Seats.CreateMany(ctx, seats); err != nil {
+		t.Fatal(err)
+	}
+	// The database refuses inconsistent seat states even if application code is buggy.
+	for _, q := range []string{
+		`UPDATE seats SET status = 'held' WHERE id = $1`, // held without order / held_until
+		`UPDATE seats SET status = 'sold' WHERE id = $1`, // sold without order
+	} {
+		if _, err := testDB.Pool.Exec(ctx, q, seats[0].ID); err == nil {
+			t.Errorf("%q must violate a check constraint", q)
+		}
+	}
+}

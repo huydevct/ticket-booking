@@ -17,6 +17,53 @@ type Config struct {
 	HTTP        HTTP
 	DB          DB
 	Auth        Auth
+	Orders      Orders
+	Valkey      Valkey
+}
+
+// Orders configures seat holds.
+type Orders struct {
+	// HoldStrategy selects how concurrent holds on the same seat are serialized:
+	// conditional | pessimistic | redis (see ADR-0005).
+	HoldStrategy string        `env:"HOLD_STRATEGY"  envDefault:"conditional"`
+	HoldTTL      time.Duration `env:"ORDER_HOLD_TTL" envDefault:"10m"`
+	// SeatLockTTL bounds how long a crashed client can block seats (redis strategy only).
+	SeatLockTTL time.Duration `env:"SEAT_LOCK_TTL" envDefault:"5s"`
+}
+
+// Valkey configures the Valkey (Redis-compatible) connection. Optional unless a feature needs it.
+type Valkey struct {
+	URL string `env:"VALKEY_URL,unset"`
+}
+
+// Worker is the configuration of the background worker (cmd/worker).
+type Worker struct {
+	LogLevel  slog.Level    `env:"LOG_LEVEL"         envDefault:"info"`
+	Interval  time.Duration `env:"WORKER_INTERVAL"   envDefault:"5s"`
+	BatchSize int           `env:"WORKER_BATCH_SIZE" envDefault:"100"`
+	DB        DB
+}
+
+// LoadWorker reads and validates the worker configuration.
+func LoadWorker() (Worker, error) {
+	cfg, err := env.ParseAs[Worker]()
+	if err != nil {
+		return Worker{}, fmt.Errorf("parse environment: %w", err)
+	}
+	var errs []error
+	if cfg.Interval <= 0 {
+		errs = append(errs, errors.New("WORKER_INTERVAL must be positive"))
+	}
+	if cfg.BatchSize < 1 || cfg.BatchSize > 10_000 {
+		errs = append(errs, errors.New("WORKER_BATCH_SIZE must be between 1 and 10000"))
+	}
+	if cfg.DB.MaxConns < 1 {
+		errs = append(errs, errors.New("DATABASE_MAX_CONNS must be at least 1"))
+	}
+	if err := errors.Join(errs...); err != nil {
+		return Worker{}, fmt.Errorf("invalid configuration: %w", err)
+	}
+	return cfg, nil
 }
 
 // HTTP configures the HTTP server.
@@ -76,6 +123,18 @@ func (c Config) validate() error {
 	}
 	if c.DB.MaxConns < 1 {
 		errs = append(errs, errors.New("DATABASE_MAX_CONNS must be at least 1"))
+	}
+	switch c.Orders.HoldStrategy {
+	case "conditional", "pessimistic":
+	case "redis":
+		if c.Valkey.URL == "" {
+			errs = append(errs, errors.New("HOLD_STRATEGY=redis requires VALKEY_URL"))
+		}
+	default:
+		errs = append(errs, errors.New("HOLD_STRATEGY must be one of conditional, pessimistic, redis"))
+	}
+	if c.Orders.HoldTTL <= 0 || c.Orders.SeatLockTTL <= 0 {
+		errs = append(errs, errors.New("ORDER_HOLD_TTL and SEAT_LOCK_TTL must be positive"))
 	}
 	return errors.Join(errs...)
 }

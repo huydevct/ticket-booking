@@ -24,13 +24,18 @@ import (
 
 	"github.com/huydevct/ticket-booking/services/booking/api"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/authn"
+	"github.com/huydevct/ticket-booking/services/booking/internal/app"
 	"github.com/huydevct/ticket-booking/services/booking/internal/config"
 	"github.com/huydevct/ticket-booking/services/booking/internal/platform/clock"
 	"github.com/huydevct/ticket-booking/services/booking/internal/server"
 	"github.com/huydevct/ticket-booking/services/booking/internal/testutil/pgtest"
+	"github.com/huydevct/ticket-booking/services/booking/internal/testutil/vktest"
 )
 
-var testDB *pgtest.DB
+var (
+	testDB     *pgtest.DB
+	testValkey *vktest.Server
+)
 
 func TestMain(m *testing.M) {
 	flag.Parse()
@@ -43,7 +48,13 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	if testValkey, err = vktest.Start(context.Background()); err != nil {
+		testDB.Close()
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	code := m.Run()
+	testValkey.Close()
 	testDB.Close()
 	os.Exit(code)
 }
@@ -61,7 +72,16 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
+	return newEnvWithStrategy(t, app.StrategyConditional)
+}
+
+// newEnvWithStrategy starts the app with the given seat hold strategy on an empty database.
+func newEnvWithStrategy(t *testing.T, strategy string) *env {
+	t.Helper()
 	if err := testDB.Reset(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := testValkey.Client.FlushAll(t.Context()).Err(); err != nil {
 		t.Fatal(err)
 	}
 	clk := clock.NewManual(t0)
@@ -74,9 +94,10 @@ func newEnv(t *testing.T) *env {
 			AccessTokenTTL:  15 * time.Minute,
 			RefreshTokenTTL: 24 * time.Hour,
 		},
+		Orders: config.Orders{HoldStrategy: strategy, HoldTTL: 10 * time.Minute, SeatLockTTL: 5 * time.Second},
 	}
 	srv, err := server.New(server.Deps{
-		Config: cfg, Pool: testDB.Pool, Clock: clk,
+		Config: cfg, Pool: testDB.Pool, Valkey: testValkey.Client, Clock: clk,
 		Logger:         slog.New(slog.DiscardHandler),
 		PasswordParams: authn.Argon2idParams{Memory: 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32},
 	})

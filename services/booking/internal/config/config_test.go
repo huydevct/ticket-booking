@@ -20,7 +20,8 @@ func TestLoadDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.HTTP.Addr != ":8000" || cfg.Auth.AccessTokenTTL != 15*time.Minute || cfg.DB.MaxConns != 10 || !cfg.DocsEnabled {
+	if cfg.HTTP.Addr != ":8000" || cfg.Auth.AccessTokenTTL != 15*time.Minute || cfg.DB.MaxConns != 10 || !cfg.DocsEnabled ||
+		cfg.Orders.HoldStrategy != "conditional" || cfg.Orders.HoldTTL != 10*time.Minute {
 		t.Errorf("unexpected defaults: %+v", cfg)
 	}
 }
@@ -35,6 +36,8 @@ func TestLoadErrors(t *testing.T) {
 		{"missing secret", map[string]string{"DATABASE_URL": "x"}, "JWT_SECRET"},
 		{"short secret", map[string]string{"DATABASE_URL": "x", "JWT_SECRET": "short"}, "at least 32 bytes"},
 		{"bad duration", map[string]string{"DATABASE_URL": "x", "JWT_SECRET": validSecret, "ACCESS_TOKEN_TTL": "soon"}, "invalid duration"},
+		{"unknown hold strategy", map[string]string{"DATABASE_URL": "x", "JWT_SECRET": validSecret, "HOLD_STRATEGY": "optimistic"}, "HOLD_STRATEGY must be one of"},
+		{"redis needs valkey", map[string]string{"DATABASE_URL": "x", "JWT_SECRET": validSecret, "HOLD_STRATEGY": "redis"}, "requires VALKEY_URL"},
 		{"access ttl longer than refresh", map[string]string{"DATABASE_URL": "x", "JWT_SECRET": validSecret, "ACCESS_TOKEN_TTL": "2h", "REFRESH_TOKEN_TTL": "1h"}, "shorter than"},
 	}
 	for _, tt := range tests {
@@ -49,5 +52,23 @@ func TestLoadErrors(t *testing.T) {
 				t.Errorf("err = %v, want it to mention %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestLoadWorker(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/db")
+	cfg, err := config.LoadWorker()
+	if err != nil {
+		t.Fatalf("LoadWorker: %v", err)
+	}
+	if cfg.Interval != 5*time.Second || cfg.BatchSize != 100 {
+		t.Errorf("unexpected defaults: %+v", cfg)
+	}
+
+	// DATABASE_URL is tagged `unset`: Load removed it from the environment, so set it again.
+	t.Setenv("DATABASE_URL", "postgres://localhost/db")
+	t.Setenv("WORKER_BATCH_SIZE", "0")
+	if _, err := config.LoadWorker(); err == nil || !strings.Contains(err.Error(), "WORKER_BATCH_SIZE") {
+		t.Errorf("want batch size error, got %v", err)
 	}
 }

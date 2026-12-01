@@ -6,6 +6,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -68,7 +69,59 @@ type SeatRepository interface {
 	CreateMany(ctx context.Context, seats []domain.Seat) error
 	ListByEvent(ctx context.Context, eventID uuid.UUID) ([]domain.Seat, error)
 	CountByEvent(ctx context.Context, eventID uuid.UUID) (int, error)
+
+	// HoldConditional atomically holds every seat of req that is holdable and returns the seats it held.
+	HoldConditional(ctx context.Context, req HoldRequest) ([]domain.Seat, error)
+	// LockForUpdate returns the requested seats of the event, row-locked in ID order.
+	LockForUpdate(ctx context.Context, eventID uuid.UUID, seatIDs []uuid.UUID) ([]domain.Seat, error)
+	// GetByIDs returns the requested seats of the event without locking.
+	GetByIDs(ctx context.Context, eventID uuid.UUID, seatIDs []uuid.UUID) ([]domain.Seat, error)
+	// MarkHeld holds the seats for req.OrderID, but only rows whose fence token is lower than req.Fence.
+	// It returns the IDs it updated.
+	MarkHeld(ctx context.Context, req HoldRequest) ([]uuid.UUID, error)
+	// SellOrderSeats marks the seats held by the order as sold and returns how many changed.
+	SellOrderSeats(ctx context.Context, orderID uuid.UUID) (int, error)
+	// ReleaseOrderSeats makes the seats still held by the order available again and returns how many changed.
+	ReleaseOrderSeats(ctx context.Context, orderID uuid.UUID) (int, error)
 }
+
+// HoldRequest asks to hold seats of one event for one order.
+type HoldRequest struct {
+	EventID   uuid.UUID
+	OrderID   uuid.UUID
+	SeatIDs   []uuid.UUID // sorted
+	HeldUntil time.Time
+	Now       time.Time
+	Fence     int64 // fencing token from a distributed lock; 0 when unused
+}
+
+// OrderRepository persists orders and their items.
+type OrderRepository interface {
+	// Create returns ErrIdempotencyKeyUsed when the user already used the order's idempotency key.
+	Create(ctx context.Context, o domain.Order) error
+	CreateItems(ctx context.Context, o domain.Order) error
+	// Get, GetForUpdate and GetByIdempotencyKey return the order with its items.
+	Get(ctx context.Context, id uuid.UUID) (domain.Order, error)
+	GetForUpdate(ctx context.Context, id uuid.UUID) (domain.Order, error)
+	GetByIdempotencyKey(ctx context.Context, userID uuid.UUID, key string) (domain.Order, error)
+	Update(ctx context.Context, o domain.Order) error
+	// ListDueForUpdate locks up to limit pending orders expired at now, skipping rows locked by others.
+	// Items are not loaded.
+	ListDueForUpdate(ctx context.Context, now time.Time, limit int) ([]domain.Order, error)
+}
+
+// ErrIdempotencyKeyUsed is returned by OrderRepository.Create on a duplicate (user, idempotency key).
+var ErrIdempotencyKeyUsed = errors.New("idempotency key already used")
+
+// SeatLocker is a distributed lock over seats (used by the "redis" hold strategy).
+type SeatLocker interface {
+	// Lock locks all seats or none. It returns a fencing token that grows with every successful lock,
+	// and a function that releases the locks. ErrSeatsLocked means another client holds one of them.
+	Lock(ctx context.Context, seatIDs []uuid.UUID) (fence int64, unlock func(context.Context), err error)
+}
+
+// ErrSeatsLocked is returned by SeatLocker.Lock when a seat is locked by someone else.
+var ErrSeatsLocked = errors.New("seats are locked")
 
 // Repositories groups every repository, bound either to the connection pool or to one transaction.
 type Repositories struct {
@@ -77,6 +130,7 @@ type Repositories struct {
 	Venues        VenueRepository
 	Events        EventRepository
 	Seats         SeatRepository
+	Orders        OrderRepository
 }
 
 // UnitOfWork runs fn inside a single database transaction.

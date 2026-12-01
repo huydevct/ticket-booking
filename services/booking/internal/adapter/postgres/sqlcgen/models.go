@@ -24,6 +24,26 @@ type Event struct {
 	UpdatedAt   time.Time
 }
 
+type Order struct {
+	ID             uuid.UUID
+	UserID         uuid.UUID
+	EventID        uuid.UUID
+	Status         string
+	TotalAmount    int64
+	Currency       string
+	ExpiresAt      time.Time
+	IdempotencyKey string
+	RequestHash    []byte
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+type OrderItem struct {
+	OrderID     uuid.UUID
+	SeatID      uuid.UUID
+	PriceAmount int64
+}
+
 type RefreshToken struct {
 	ID         uuid.UUID
 	UserID     uuid.UUID
@@ -44,6 +64,9 @@ type Seat struct {
 	PriceAmount int64
 	Status      string
 	CreatedAt   time.Time
+	OrderID     *uuid.UUID
+	HeldUntil   *time.Time
+	FenceToken  int64
 }
 
 type User struct {

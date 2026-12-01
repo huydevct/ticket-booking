@@ -12,7 +12,7 @@ import (
 // SeatStatus is the sale state of a seat.
 type SeatStatus string
 
-// Seat statuses. Holding and selling seats arrives in Phase 2.
+// Seat statuses.
 const (
 	SeatAvailable SeatStatus = "available"
 	SeatHeld      SeatStatus = "held"
@@ -35,7 +35,31 @@ type Seat struct {
 	Number      int
 	PriceAmount int64 // minor units of the event currency
 	Status      SeatStatus
+	OrderID     *uuid.UUID // order holding or owning the seat; nil when available
+	HeldUntil   *time.Time // set while held
 	CreatedAt   time.Time
+}
+
+// IsHoldable reports whether a new order may hold the seat at now: it is available,
+// or it is held by a hold that has already expired (lazy reclaim — no need to wait for the expiry worker).
+func (s Seat) IsHoldable(now time.Time) bool {
+	switch s.Status {
+	case SeatAvailable:
+		return true
+	case SeatHeld:
+		return s.HeldUntil != nil && !now.Before(*s.HeldUntil)
+	case SeatSold:
+		return false
+	}
+	return false
+}
+
+// EffectiveStatus is the status buyers should see: an expired hold counts as available.
+func (s Seat) EffectiveStatus(now time.Time) SeatStatus {
+	if s.Status == SeatHeld && s.IsHoldable(now) {
+		return SeatAvailable
+	}
+	return s.Status
 }
 
 // SeatRow describes a contiguous range of seats in one row, e.g. section A, row 3, seats 1–20.

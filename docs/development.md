@@ -9,7 +9,8 @@ ticket-booking/
 ├── go.work                     # Go workspace — lists every module
 ├── services/
 │   └── booking/                # booking service module
-│       ├── cmd/api/            # entrypoint
+│       ├── cmd/api/            # HTTP API entrypoint
+│       ├── cmd/worker/         # background worker entrypoint
 │       ├── api/openapi.yaml    # HTTP contract
 │       ├── internal/           # domain, app, adapters, ... (see architecture.md)
 │       ├── migrations/         # goose SQL migrations
@@ -17,6 +18,7 @@ ticket-booking/
 │       ├── api.http            # manual requests (REST Client)
 │       └── .env.example        # service config template
 ├── docs/                       # documentation + ADRs
+├── loadtest/                   # k6 seat contention test (seed, script, verification)
 ├── compose.yaml                # local infrastructure
 ├── Makefile                    # all dev commands
 ├── .golangci.yml               # lint/format configuration
@@ -35,11 +37,13 @@ Run `make` (or `make help`) for the full list.
 | Infrastructure | `up` / `down` / `nuke` | Start / stop / stop and delete data |
 | | `ps`, `logs s=<svc>`, `psql` | Status, logs, open a psql shell |
 | Dev | `run SERVICE=<svc>` | Run a service's API with `services/<svc>/.env` |
+| | `run-worker SERVICE=<svc>` | Run the background worker with `services/<svc>/.env` |
 | | `generate SERVICE=<svc>` | Regenerate sqlc code |
 | | `promote-admin email=<x>` | Give a registered user the admin role |
 | | `build`, `build-bin`, `tidy` | Compile all / build a binary into `dist/` / `go mod tidy` all |
 | Quality | `fmt`, `lint`, `test`, `test-unit`, `cover`, `check` | Format, lint, all tests, unit tests only, coverage, lint + test |
 | Migrations | `migrate-create name=<x>`, `migrate-up`, `migrate-down`, `migrate-status` | Manage migrations (goose) |
+| Load test | `loadtest strategy=<s>`, `loadtest-all` | k6 seat contention test (**wipes the local DB**) |
 | Cleanup | `clean` | Remove `coverage/`, `dist/` |
 
 `build`, `tidy`, `fmt`, `lint`, `test`, `test-unit` and `cover` loop over **every module** in `go.work`.
@@ -54,7 +58,7 @@ Run `make` (or `make help`) for the full list.
 
 Versions are pinned in the `Makefile`. To upgrade, change the `*_VERSION` variable and run `make tools` — the tool reinstalls automatically thanks to the `bin/.<tool>-<version>` stamp file.
 
-Key libraries of the booking service: `pgx/v5` (Postgres driver), `golang-jwt/jwt/v5`, `x/crypto/argon2`, `google/uuid` (UUIDv7), `caarlos0/env` (config), `testcontainers-go` and `kin-openapi` (tests only).
+Key libraries of the booking service: `pgx/v5` (Postgres driver), `go-redis/v9` (Valkey), `golang-jwt/jwt/v5`, `x/crypto/argon2`, `google/uuid` (UUIDv7), `caarlos0/env` (config), `testcontainers-go` and `kin-openapi` (tests only). Load tests use k6 in Docker (`grafana/k6`).
 
 ## Adding a new module / service
 
@@ -93,14 +97,35 @@ The new module is picked up by `make lint/test/build` automatically.
 | Kind | Where | Needs Docker | What it covers |
 |---|---|---|---|
 | Unit | `internal/domain`, `internal/adapter/authn`, `internal/config` | No | Business rules, crypto, config parsing — table-driven |
-| Integration | `internal/adapter/postgres` | Yes | Repositories against a real PostgreSQL (constraints, locking, pagination, rollback) |
-| End-to-end + contract | `internal/e2e` | Yes | The whole app over HTTP; every response is validated against `api/openapi.yaml` |
+| Integration | `internal/adapter/postgres` | Yes | Repositories against a real PostgreSQL (constraints, locking, pagination, rollback, fencing) |
+| Integration | `internal/adapter/valkey` | Yes | Seat lock scripts against a real Valkey (all-or-nothing, fencing tokens, stale unlock, 50 concurrent lockers) |
+| End-to-end + contract | `internal/e2e` | Yes | The whole app over HTTP; every response is validated against `api/openapi.yaml`. Includes concurrent seat contention for **all three hold strategies** and parallel expiry workers |
+| Load | `loadtest/` | Yes | k6: thousands of simultaneous buyers; correctness verified with SQL afterwards (see below) |
 
 - Always run with `-race`. `make test-unit` (`-short`) skips the Docker-based packages.
-- Integration/e2e packages start **one** PostgreSQL container per package in `TestMain` (`internal/testutil/pgtest`), apply the embedded migrations, and truncate tables before each test.
+- Integration/e2e packages start **one** PostgreSQL (and, where needed, Valkey) container per package in `TestMain` (`internal/testutil/pgtest`, `internal/testutil/vktest`), apply the embedded migrations, and truncate tables / flush Valkey before each test.
+- Concurrency tests: start goroutines behind a closed channel so they fire together, never call `t.Fatal` from them, and run them repeatedly (`-count=10 -race`) before trusting them.
 - E2E tests use `clock.Manual` to move time forward (token expiry) and cheap argon2 parameters for speed.
 - Prefer **table-driven tests** with `t.Run`; mark independent tests `t.Parallel()` (not when using `t.Setenv` or a shared database).
 - `make cover` uses `-coverpkg=./...`, so code exercised through e2e tests counts towards each package's coverage.
+
+## Load testing
+
+```bash
+make up && make migrate-up                    # local infrastructure + schema
+make loadtest strategy=conditional            # or pessimistic | redis; USERS=5000 SEATS=100 by default
+make loadtest-all                             # all three strategies
+```
+
+**It wipes the local database.** `loadtest/run.sh`:
+
+1. seeds `USERS` buyers and `SEATS` seats (`loadtest/seed.sql`, deterministic user IDs);
+2. starts `dist/booking-api` with the strategy and a test-only JWT secret;
+3. runs `loadtest/seat-contention.js` in the `grafana/k6` container: every buyer sends one `POST /v1/orders` at the same moment, with a token minted by the script (no logins — 5000 concurrent argon2 hashes would need ~95 GB of RAM);
+4. prints throughput and p50/p95/p99, saves the full k6 summary to `loadtest/results/` (git-ignored);
+5. runs `loadtest/verify.sql`: no seat in two active orders, every held seat matches its order, every order holds all its seats.
+
+Record notable results in the relevant ADR (see [ADR-0005](adr/0005-seat-hold-strategy.md)).
 
 ## Database migrations
 

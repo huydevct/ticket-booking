@@ -11,6 +11,8 @@ Code map used below:
 | handler | `internal/adapter/httpapi/handler.go` |
 | `Auth` service | `internal/app/auth.go` |
 | `Catalog` service | `internal/app/catalog.go` |
+| `Orders` service, hold strategies | `internal/app/orders.go`, `internal/app/hold.go` |
+| seat lock (redis strategy) | `internal/adapter/valkey/seatlock.go` |
 | domain | `internal/domain/*.go` |
 | repositories / SQL | `internal/adapter/postgres/repos.go`, `queries/*.sql` |
 
@@ -44,7 +46,7 @@ Inside a handler the order is always:
 
 > Because parsing happens before the use case, an anonymous request with an invalid body or ID gets **400**, not 401.
 
-Error rendering (`writeError`): `*domain.Error` → status by kind (validation 400, not found 404, conflict 409, unauthenticated 401, forbidden 403) with its message as `detail`; any other error → 500 with a generic message, logged with the `request_id`. A cancelled request (client went away) is logged and nothing is written.
+Error rendering (`writeError`): `*domain.Error` → status by kind (validation 400, not found 404, conflict 409, unauthenticated 401, forbidden 403, unprocessable 422) with its message as `detail`; any other error → 500 with a generic message, logged with the `request_id`. A cancelled request (client went away) is logged and nothing is written.
 
 ---
 
@@ -350,11 +352,125 @@ Errors: 400, 401, 403, 404, 409.
 |---|---|
 | 1 | Same visibility check as `GET /v1/events/{id}` (non-admins: published only → else 404) |
 | 2 | `ListSeatsByEvent`: `ORDER BY section, row_label, number` (text ordering: row `"10"` sorts before `"2"`) |
-| 3 | `200 {event_id, items}` — the full map, not paginated (≤ a few thousand seats per event) |
+| 3 | Each seat is reported with its **effective** status: `held` with `held_until` in the past → `available` |
+| 4 | `200 {event_id, items}` — the full map, not paginated (≤ a few thousand seats per event) |
 
-The two queries are not in one transaction; a seat map is a read-only snapshot and seats cannot change after publishing.
+The two queries are not in one transaction; a seat map is a read-only snapshot.
 
 Errors: 400, 401, 404.
+
+---
+
+## Orders
+
+### `POST /v1/orders` — place an order (hold seats)
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Orders service
+    participant L as Valkey (redis strategy only)
+    participant DB as PostgreSQL
+    C->>S: {event_id, seat_ids} + Idempotency-Key
+    S->>DB: SELECT order WHERE user_id, idempotency_key
+    alt key already used
+        S-->>C: 201 same order + Idempotent-Replayed (or 422 if the request differs)
+    end
+    S->>DB: SELECT event (must be published, not started)
+    opt HOLD_STRATEGY=redis
+        S->>L: Lua: lock all seat keys or none → fencing token
+        L-->>S: token / busy → 409
+    end
+    S->>DB: BEGIN
+    S->>DB: INSERT orders (pending, idempotency_key)
+    S->>DB: hold seats (strategy-specific, see below)
+    alt some seat not holdable
+        S->>DB: ROLLBACK (nothing held, no order)
+        S-->>C: 409 seats are not available: …
+    else all seats held
+        S->>DB: COPY order_items · UPDATE orders SET total
+        S->>DB: COMMIT
+        S-->>C: 201 pending order, expires_at = now + 10 min
+    end
+    opt redis
+        S->>L: Lua: delete seat keys still owned by us
+    end
+```
+
+| Step | Detail |
+|---|---|
+| 1 | Decode `{event_id, seat_ids}`; caller must be authenticated (401) |
+| 2 | `Idempotency-Key` header present, ≤ 255 chars → else 400 (field `Idempotency-Key`) |
+| 3 | **Replay check first**: `request_hash` = SHA-256(event_id + sorted seat IDs). `GetOrderByIdempotencyKey(user, key)` → found & same hash → `201` + `Idempotent-Replayed: true`; found & different hash → **422** |
+| 4 | `GetEvent`: missing or not published → 400 (field `event_id`) |
+| 5 | `domain.NewOrder`: event on sale (published, not started → else 409); 1–10 seats, no duplicates, no nil IDs (400). Seat IDs are **sorted** — every transaction locks seats in the same order, so overlapping orders cannot deadlock |
+| 6 | *(redis only)* lock all seats in Valkey (TTL `SEAT_LOCK_TTL`); someone else holds one → **409** without touching the database |
+| 7 | **Transaction**: `CreateOrder` first — a concurrent duplicate with the same key waits on the unique index and then fails, then goes to step 3's replay |
+| 8 | Hold the seats with the configured strategy (table below). Any seat not holdable → the error rolls back the whole transaction → **409** listing the unavailable seats |
+| 9 | `Order.AttachSeats` captures each seat's price; `COPY` into `order_items`; `UpdateOrder` sets the total |
+| 10 | Commit → `201` + `Location: /v1/orders/{id}` |
+
+"Holdable" = `status = 'available'`, **or** `status = 'held'` with `held_until <= now` (an expired hold is reclaimed on the spot — lazy reclaim).
+
+| Strategy | Step 8 in SQL | Who waits on whom |
+|---|---|---|
+| `conditional` (default) | `UPDATE seats SET status='held', order_id, held_until WHERE event_id AND id = ANY(…) AND <holdable> RETURNING *` — fewer rows than requested → 409 | Concurrent writers of the same seat wait for the row lock, then re-check `WHERE` and get 0 rows |
+| `pessimistic` | `SELECT … ORDER BY id FOR UPDATE`, check `Seat.IsHoldable` in Go, then `MarkSeatsHeld` | Everyone queues on the row locks until the winner commits |
+| `redis` | `GetSeatsByIDs` (no DB lock), check in Go, `MarkSeatsHeld … WHERE fence_token < $fence` | Losers are rejected by Valkey in step 6; the fencing token rejects a writer whose lock expired |
+
+Strategy comparison with load test numbers: [ADR-0005](adr/0005-seat-hold-strategy.md).
+
+| Status | When |
+|---|---|
+| 400 | Bad body, missing/long `Idempotency-Key`, unknown/unpublished event, empty/duplicate/too many seats |
+| 401 | Anonymous |
+| 409 | Seat(s) not available (message lists them), event not on sale, seats locked by another buyer (redis), Postgres deadlock/serialization abort |
+| 422 | `Idempotency-Key` reused with a different request |
+
+### `GET /v1/orders/{id}`
+
+`id` UUID (400) → authenticated (401) → `GetOrder` + `ListOrderItems` (404) → caller is not the owner and not admin → **404** (orders of others are invisible) → `200`.
+
+### `POST /v1/orders/{id}/confirm`
+
+| Step | Detail |
+|---|---|
+| 1 | Authenticated; transaction; `GetOrderForUpdate` locks the order row (404; not owner/admin → 404) |
+| 2 | `Order.Confirm`: must be `pending` and `now < expires_at` → else 409 (`order has expired`) |
+| 3 | `SellOrderSeats`: `UPDATE seats SET status='sold', held_until=NULL WHERE order_id=$1 AND status='held'` — must change exactly as many rows as the order has items, else 409 |
+| 4 | `UpdateOrder` → commit → `200` confirmed order |
+
+Simulated payment: Phase 3 replaces step 2–3 with a call to the payment service.
+
+### `POST /v1/orders/{id}/cancel`
+
+Same locking as confirm. `Order.Cancel` (pending only → else 409), then `ReleaseOrderSeats`: `UPDATE seats SET status='available', order_id=NULL, held_until=NULL WHERE order_id=$1 AND status='held'`. The seats are buyable immediately.
+
+---
+
+## Background worker — expiring holds
+
+`cmd/worker` (`make run-worker`) runs every `WORKER_INTERVAL` (5 s):
+
+```mermaid
+sequenceDiagram
+    participant W as worker
+    participant DB as PostgreSQL
+    loop until a batch is not full
+        W->>DB: BEGIN
+        W->>DB: SELECT … FROM orders WHERE status='pending' AND expires_at <= now ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED
+        loop each order
+            W->>DB: UPDATE seats SET status='available', order_id=NULL … WHERE order_id=$1 AND status='held'
+            W->>DB: UPDATE orders SET status='expired'
+        end
+        W->>DB: COMMIT
+    end
+```
+
+- **Several workers at once** are safe: `SKIP LOCKED` gives each transaction a different set of orders.
+- **Crash mid-batch**: the transaction rolls back; the orders are still `pending` and the next round picks them up.
+- **Lazy reclaim** means correctness does not depend on the worker: an expired hold can already be taken by a new order, and an expired order cannot be confirmed. The release only touches seats still pointing at the expired order.
+- On SIGTERM the current round finishes, then the worker exits.
 
 ---
 
@@ -376,6 +492,10 @@ sequenceDiagram
     Admin->>API: POST /v1/events/{id}/publish
     Buyer->>API: GET /v1/events, GET /v1/events/{id}/seats
     API-->>Buyer: 200 published event + seat map
+    Buyer->>API: POST /v1/orders (Idempotency-Key)
+    API-->>Buyer: 201 pending order, seats held 10 min
+    Buyer->>API: POST /v1/orders/{id}/confirm
+    API-->>Buyer: 200 confirmed, seats sold
 ```
 
-Buying a seat (hold → order → payment) is the subject of Phases 2–4.
+Real payment (payment service, saga) replaces the simulated confirm in Phases 3–4.

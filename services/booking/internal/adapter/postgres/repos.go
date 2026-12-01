@@ -211,17 +211,147 @@ func (r seatRepo) ListByEvent(ctx context.Context, eventID uuid.UUID) ([]domain.
 	if err != nil {
 		return nil, mapErr(err, "seat")
 	}
+	return toSeats(rows), nil
+}
+
+func toSeats(rows []sqlcgen.Seat) []domain.Seat {
 	out := make([]domain.Seat, len(rows))
 	for i, row := range rows {
 		out[i] = domain.Seat{
 			ID: row.ID, EventID: row.EventID, Section: row.Section, Row: row.RowLabel, Number: int(row.Number),
-			PriceAmount: row.PriceAmount, Status: domain.SeatStatus(row.Status), CreatedAt: row.CreatedAt,
+			PriceAmount: row.PriceAmount, Status: domain.SeatStatus(row.Status),
+			OrderID: row.OrderID, HeldUntil: row.HeldUntil, CreatedAt: row.CreatedAt,
 		}
 	}
-	return out, nil
+	return out
 }
 
 func (r seatRepo) CountByEvent(ctx context.Context, eventID uuid.UUID) (int, error) {
 	n, err := r.q.CountSeatsByEvent(ctx, eventID)
 	return int(n), mapErr(err, "seat")
+}
+
+// ---- seat holds ----
+
+func (r seatRepo) HoldConditional(ctx context.Context, req app.HoldRequest) ([]domain.Seat, error) {
+	rows, err := r.q.HoldSeatsConditional(ctx, sqlcgen.HoldSeatsConditionalParams{
+		OrderID: &req.OrderID, HeldUntil: &req.HeldUntil, EventID: req.EventID, SeatIds: req.SeatIDs, Now: &req.Now,
+	})
+	if err != nil {
+		return nil, mapErr(err, "seat")
+	}
+	return toSeats(rows), nil
+}
+
+func (r seatRepo) LockForUpdate(ctx context.Context, eventID uuid.UUID, seatIDs []uuid.UUID) ([]domain.Seat, error) {
+	rows, err := r.q.LockSeatsForUpdate(ctx, sqlcgen.LockSeatsForUpdateParams{EventID: eventID, SeatIds: seatIDs})
+	if err != nil {
+		return nil, mapErr(err, "seat")
+	}
+	return toSeats(rows), nil
+}
+
+func (r seatRepo) GetByIDs(ctx context.Context, eventID uuid.UUID, seatIDs []uuid.UUID) ([]domain.Seat, error) {
+	rows, err := r.q.GetSeatsByIDs(ctx, sqlcgen.GetSeatsByIDsParams{EventID: eventID, SeatIds: seatIDs})
+	if err != nil {
+		return nil, mapErr(err, "seat")
+	}
+	return toSeats(rows), nil
+}
+
+func (r seatRepo) MarkHeld(ctx context.Context, req app.HoldRequest) ([]uuid.UUID, error) {
+	ids, err := r.q.MarkSeatsHeld(ctx, sqlcgen.MarkSeatsHeldParams{
+		OrderID: &req.OrderID, HeldUntil: &req.HeldUntil, Fence: req.Fence, SeatIds: req.SeatIDs,
+	})
+	return ids, mapErr(err, "seat")
+}
+
+func (r seatRepo) SellOrderSeats(ctx context.Context, orderID uuid.UUID) (int, error) {
+	n, err := r.q.SellOrderSeats(ctx, &orderID)
+	return int(n), mapErr(err, "seat")
+}
+
+func (r seatRepo) ReleaseOrderSeats(ctx context.Context, orderID uuid.UUID) (int, error) {
+	n, err := r.q.ReleaseOrderSeats(ctx, &orderID)
+	return int(n), mapErr(err, "seat")
+}
+
+// ---- orders ----
+
+type orderRepo struct{ q *sqlcgen.Queries }
+
+func (r orderRepo) Create(ctx context.Context, o domain.Order) error {
+	return mapErr(r.q.CreateOrder(ctx, sqlcgen.CreateOrderParams{
+		ID: o.ID, UserID: o.UserID, EventID: o.EventID, Status: string(o.Status), TotalAmount: o.TotalAmount,
+		Currency: o.Currency, ExpiresAt: o.ExpiresAt, IdempotencyKey: o.IdempotencyKey, RequestHash: o.RequestHash,
+		CreatedAt: o.CreatedAt, UpdatedAt: o.UpdatedAt,
+	}), "order")
+}
+
+func (r orderRepo) CreateItems(ctx context.Context, o domain.Order) error {
+	params := make([]sqlcgen.CreateOrderItemsParams, len(o.Items))
+	for i, it := range o.Items {
+		params[i] = sqlcgen.CreateOrderItemsParams{OrderID: o.ID, SeatID: it.SeatID, PriceAmount: it.PriceAmount}
+	}
+	_, err := r.q.CreateOrderItems(ctx, params)
+	return mapErr(err, "order item")
+}
+
+func (r orderRepo) Get(ctx context.Context, id uuid.UUID) (domain.Order, error) {
+	row, err := r.q.GetOrder(ctx, id)
+	return r.withItems(ctx, row, err)
+}
+
+func (r orderRepo) GetForUpdate(ctx context.Context, id uuid.UUID) (domain.Order, error) {
+	row, err := r.q.GetOrderForUpdate(ctx, id)
+	return r.withItems(ctx, row, err)
+}
+
+func (r orderRepo) GetByIdempotencyKey(ctx context.Context, userID uuid.UUID, key string) (domain.Order, error) {
+	row, err := r.q.GetOrderByIdempotencyKey(ctx, sqlcgen.GetOrderByIdempotencyKeyParams{UserID: userID, IdempotencyKey: key})
+	return r.withItems(ctx, row, err)
+}
+
+func (r orderRepo) withItems(ctx context.Context, row sqlcgen.Order, err error) (domain.Order, error) {
+	if err != nil {
+		return domain.Order{}, mapErr(err, "order")
+	}
+	o := toOrder(row)
+	items, err := r.q.ListOrderItems(ctx, o.ID)
+	if err != nil {
+		return domain.Order{}, mapErr(err, "order item")
+	}
+	o.Items = make([]domain.OrderItem, len(items))
+	for i, it := range items {
+		o.Items[i] = domain.OrderItem{SeatID: it.SeatID, PriceAmount: it.PriceAmount}
+	}
+	return o, nil
+}
+
+func (r orderRepo) Update(ctx context.Context, o domain.Order) error {
+	return mapErr(r.q.UpdateOrder(ctx, sqlcgen.UpdateOrderParams{
+		ID: o.ID, Status: string(o.Status), TotalAmount: o.TotalAmount, UpdatedAt: o.UpdatedAt,
+	}), "order")
+}
+
+func (r orderRepo) ListDueForUpdate(ctx context.Context, now time.Time, limit int) ([]domain.Order, error) {
+	rows, err := r.q.ListDueOrdersForUpdate(ctx, sqlcgen.ListDueOrdersForUpdateParams{
+		Now: now, Lim: int32(limit), //nolint:gosec // batch size is a small configured value
+	})
+	if err != nil {
+		return nil, mapErr(err, "order")
+	}
+	out := make([]domain.Order, len(rows))
+	for i, row := range rows {
+		out[i] = toOrder(row)
+	}
+	return out, nil
+}
+
+func toOrder(r sqlcgen.Order) domain.Order {
+	return domain.Order{
+		ID: r.ID, UserID: r.UserID, EventID: r.EventID, Status: domain.OrderStatus(r.Status),
+		TotalAmount: r.TotalAmount, Currency: r.Currency, ExpiresAt: r.ExpiresAt,
+		IdempotencyKey: r.IdempotencyKey, RequestHash: r.RequestHash, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+	}
 }

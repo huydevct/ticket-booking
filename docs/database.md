@@ -14,6 +14,11 @@ erDiagram
     refresh_tokens |o--o| refresh_tokens : "replaced_by"
     venues ||--o{ events : "hosts"
     events ||--o{ seats : "has"
+    users ||--o{ orders : "places"
+    events ||--o{ orders : "for"
+    orders ||--|{ order_items : "contains"
+    seats ||--o{ order_items : "appears in"
+    orders |o--o{ seats : "holds / owns (seats.order_id)"
 
     users {
         uuid id PK
@@ -61,7 +66,28 @@ erDiagram
         integer number
         bigint price_amount "minor units"
         text status "available | held | sold"
+        uuid order_id FK "nullable: holder/owner"
+        timestamptz held_until "nullable: set while held"
+        bigint fence_token "redis strategy"
         timestamptz created_at
+    }
+    orders {
+        uuid id PK
+        uuid user_id FK
+        uuid event_id FK
+        text status "pending | confirmed | cancelled | expired"
+        bigint total_amount
+        text currency
+        timestamptz expires_at
+        text idempotency_key "UK with user_id"
+        bytea request_hash
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    order_items {
+        uuid order_id PK
+        uuid seat_id PK
+        bigint price_amount
     }
 ```
 
@@ -183,7 +209,10 @@ The seat inventory of an event. Created in bulk by `POST /v1/events/{id}/seats`.
 | `row_label` | `text` | no | — | 1–10 characters (`row` is a reserved word in SQL) |
 | `number` | `integer` | no | — | 1–9999 |
 | `price_amount` | `bigint` | no | — | Minor units of `events.currency` |
-| `status` | `text` | no | `'available'` | `available`, `held`, `sold` (holds/sales arrive in Phase 2) |
+| `status` | `text` | no | `'available'` | `available`, `held`, `sold` |
+| `order_id` | `uuid` | yes | — | FK → `orders.id`: the order holding (`held`) or owning (`sold`) the seat. **One column on one row** — two orders can never own a seat at once |
+| `held_until` | `timestamptz` | yes | — | End of the hold; set only while `held`. A hold with `held_until <= now` may be taken over (lazy reclaim) |
+| `fence_token` | `bigint` | no | `0` | Highest fencing token that wrote the row (redis strategy, see ADR-0005) |
 | `created_at` | `timestamptz` | no | — | |
 
 | Constraint / index | Definition | Purpose |
@@ -194,6 +223,61 @@ The seat inventory of an event. Created in bulk by `POST /v1/events/{id}/seats`.
 | `seats_number_check` | `CHECK (number > 0)` | |
 | `seats_price_check` | `CHECK (price_amount >= 0)` | |
 | `seats_status_check` | `CHECK (status IN ('available','held','sold'))` | |
+| `seats_order_id_fkey` | `FOREIGN KEY (order_id) REFERENCES orders` | |
+| `seats_owner_consistency` | `CHECK ((status = 'available') = (order_id IS NULL))` | A seat has an owner **iff** it is not available |
+| `seats_hold_consistency` | `CHECK ((status = 'held') = (held_until IS NOT NULL))` | Only held seats have an expiry |
+| `seats_order_id_idx` | `INDEX (order_id) WHERE order_id IS NOT NULL` (partial) | Confirm/cancel/expire find an order's seats; available seats are not indexed |
+
+Seat states:
+
+| `status` | `order_id` | `held_until` | Meaning |
+|---|---|---|---|
+| `available` | null | null | Can be held |
+| `held` | order | future | Held by a pending order |
+| `held` | order | past | Hold expired — holdable again; shown as `available` in the API |
+| `sold` | order | null | Bought by a confirmed order |
+
+### `orders`
+
+Created by `POST /v1/orders`. Design: [ADR-0005](adr/0005-seat-hold-strategy.md), [ADR-0006](adr/0006-idempotency-in-orders-table.md).
+
+| Column | Type | Null | Default | Description |
+|---|---|---|---|---|
+| `id` | `uuid` | no | — | PK, UUIDv7 |
+| `user_id` | `uuid` | no | — | FK → `users.id` |
+| `event_id` | `uuid` | no | — | FK → `events.id` |
+| `status` | `text` | no | — | `pending` → `confirmed` / `cancelled` / `expired` |
+| `total_amount` | `bigint` | no | `0` | Sum of item prices (minor units) |
+| `currency` | `text` | no | — | Copied from the event |
+| `expires_at` | `timestamptz` | no | — | End of the seat hold (`created_at + ORDER_HOLD_TTL`) |
+| `idempotency_key` | `text` | no | — | Client's `Idempotency-Key` |
+| `request_hash` | `bytea` | no | — | SHA-256 of event ID + sorted seat IDs; detects key reuse with another request |
+| `created_at`, `updated_at` | `timestamptz` | no | — | |
+
+| Constraint / index | Definition | Purpose |
+|---|---|---|
+| `orders_pkey` | `PRIMARY KEY (id)` | |
+| `orders_user_id_fkey`, `orders_event_id_fkey` | foreign keys | |
+| `orders_user_idempotency_key` | `UNIQUE (user_id, idempotency_key)` | At most one order per key and user — even for concurrent duplicates |
+| `orders_status_check` | `CHECK (status IN ('pending','confirmed','cancelled','expired'))` | |
+| `orders_total_check` | `CHECK (total_amount >= 0)` | |
+| `orders_pending_expires_at_idx` | `INDEX (expires_at) WHERE status = 'pending'` (partial) | The expiry worker scans only pending orders, oldest first; finished orders are not indexed |
+| `orders_user_id_idx` | `INDEX (user_id)` | FK lookups / future "my orders" |
+
+### `order_items`
+
+| Column | Type | Null | Default | Description |
+|---|---|---|---|---|
+| `order_id` | `uuid` | no | — | FK → `orders.id`, `ON DELETE CASCADE` |
+| `seat_id` | `uuid` | no | — | FK → `seats.id` |
+| `price_amount` | `bigint` | no | — | Seat price captured when the seat was held |
+
+| Constraint / index | Definition | Purpose |
+|---|---|---|
+| `order_items_pkey` | `PRIMARY KEY (order_id, seat_id)` | A seat appears once per order |
+| `order_items_order_id_fkey`, `order_items_seat_id_fkey` | foreign keys | |
+| `order_items_price_check` | `CHECK (price_amount >= 0)` | |
+| `order_items_seat_id_idx` | `INDEX (seat_id)` | History of a seat / verification queries |
 
 ### `goose_db_version`
 
@@ -209,7 +293,9 @@ Created and managed by goose: one row per applied migration. Do not modify by ha
 | `23505` unique violation on `users_email_key` | `Conflict("email is already registered")` | 409 |
 | `23505` on `seats_event_position_key` | `Conflict("one or more seats already exist for this event")` | 409 |
 | `23505` on another constraint | `Conflict("<resource> already exists")` | 409 |
+| `23505` on `orders_user_idempotency_key` | `app.ErrIdempotencyKeyUsed` → replay of the existing order | 201 / 422 |
 | `23503` foreign key violation | `Conflict("<resource> references a missing or in-use resource")` | 409 |
+| `40P01` deadlock, `40001` serialization failure, `55P03` lock not available | `Conflict("the request conflicted with a concurrent one; please retry")` | 409 |
 | anything else | wrapped error | 500 (logged) |
 
 ## Query catalog
@@ -237,6 +323,19 @@ Every query the service runs. Names match the sqlc functions in `sqlcgen`.
 | `CreateSeats` | `COPY seats (…) FROM STDIN` | — | add seats |
 | `ListSeatsByEvent` | `… WHERE event_id = $1 ORDER BY section, row_label, number` | — | list seats |
 | `CountSeatsByEvent` | `SELECT count(*) FROM seats WHERE event_id = $1` | — | publish |
+| `CreateOrder` | `INSERT INTO orders …` | unique index | place order |
+| `GetOrder` / `GetOrderForUpdate` | `SELECT * FROM orders WHERE id = $1 [FOR UPDATE]` | row (ForUpdate) | get / confirm, cancel |
+| `GetOrderByIdempotencyKey` | `… WHERE user_id = $1 AND idempotency_key = $2` | — | place order (replay) |
+| `UpdateOrder` | `UPDATE orders SET status, total_amount, updated_at WHERE id = $1` | row | place, confirm, cancel, expire |
+| `ListDueOrdersForUpdate` | `… WHERE status='pending' AND expires_at <= $now ORDER BY expires_at LIMIT n FOR UPDATE SKIP LOCKED` | rows, skip locked | worker |
+| `CreateOrderItems` | `COPY order_items FROM STDIN` | — | place order |
+| `ListOrderItems` | `SELECT * FROM order_items WHERE order_id = $1 ORDER BY seat_id` | — | every order read |
+| `HoldSeatsConditional` | `UPDATE seats SET status='held', … WHERE event_id AND id = ANY($ids) AND (available OR expired hold) RETURNING *` | rows | place order (conditional) |
+| `LockSeatsForUpdate` | `SELECT * FROM seats WHERE event_id AND id = ANY($ids) ORDER BY id FOR UPDATE` | rows | place order (pessimistic) |
+| `GetSeatsByIDs` | `SELECT * FROM seats WHERE event_id AND id = ANY($ids) ORDER BY id` | — | place order (redis) |
+| `MarkSeatsHeld` | `UPDATE seats SET status='held', …, fence_token = GREATEST(…) WHERE id = ANY($ids) AND ($fence = 0 OR fence_token < $fence) RETURNING id` | rows | place order (pessimistic, redis) |
+| `SellOrderSeats` | `UPDATE seats SET status='sold', held_until=NULL WHERE order_id=$1 AND status='held'` | rows | confirm |
+| `ReleaseOrderSeats` | `UPDATE seats SET status='available', order_id=NULL, held_until=NULL WHERE order_id=$1 AND status='held'` | rows | cancel, worker |
 
 ## Transactions and locking
 
@@ -248,6 +347,9 @@ Operations that read a row, decide, then write run inside `app.UnitOfWork` (one 
 | Update / publish / cancel event | `events` row | Lost updates between concurrent admin actions |
 | Add seats | `events` row | Seats being added while another request publishes the event |
 | Publish | `events` row, then `count(*)` on seats | Publishing an event whose seats are being changed |
+| Place order | unique index entry `(user_id, idempotency_key)`, then the seat rows (sorted IDs) | Two orders winning one seat; duplicate orders for one idempotency key; deadlocks between overlapping orders |
+| Confirm / cancel order | `orders` row | Confirm racing cancel or the expiry worker |
+| Expire orders (worker) | `orders` rows with `SKIP LOCKED` | Two workers expiring the same order |
 
 Everything else runs as single statements on the pool (autocommit).
 
@@ -259,6 +361,7 @@ Everything else runs as single statements on the pool (autocommit).
 |---|---|---|
 | 1 | `00001_create_users.sql` | `users`, `refresh_tokens` |
 | 2 | `00002_create_catalog.sql` | `venues`, `events`, `seats` |
+| 3 | `00003_create_orders.sql` | `orders`, `order_items`; adds `seats.order_id`, `held_until`, `fence_token` and the seat consistency checks |
 
 Workflow and rules: [development.md › Database migrations](development.md#database-migrations).
 The same files are embedded into the binary (`migrations.FS`) and applied by the tests through the goose library.
@@ -281,6 +384,15 @@ SELECT e.name, e.status, s.status AS seat_status, count(*)
 FROM events e JOIN seats s ON s.event_id = e.id
 GROUP BY e.name, e.status, s.status ORDER BY e.name;
 
+-- Who holds what right now (expired holds included)
+SELECT s.section, s.row_label, s.number, s.status, s.held_until, u.email
+FROM seats s LEFT JOIN orders o ON o.id = s.order_id LEFT JOIN users u ON u.id = o.user_id
+WHERE s.event_id = '<event-id>' ORDER BY 1, 2, 3;
+
+-- No seat may belong to two active orders (must return no rows)
+SELECT oi.seat_id, count(*) FROM order_items oi JOIN orders o ON o.id = oi.order_id
+WHERE o.status IN ('pending', 'confirmed') GROUP BY oi.seat_id HAVING count(*) > 1;
+
 -- Check that a list query uses the keyset index
 EXPLAIN ANALYZE
 SELECT * FROM events
@@ -291,4 +403,5 @@ ORDER BY starts_at, id LIMIT 21;
 ## Known gaps
 
 - Expired/revoked `refresh_tokens` rows are never purged — a cleanup job is planned once the service has workers.
-- Orders and seat holds are not persisted yet (Phase 2).
+- Finished orders and their idempotency keys are kept forever — an archival/retention job is planned.
+- There is no per-user ticket limit yet; implementing one by "count then insert" would be exposed to write skew (see ROADMAP Phase 2).

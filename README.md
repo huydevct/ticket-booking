@@ -9,6 +9,8 @@ many users competing for the same seat, consistent payments, asynchronous event 
 
 - Accounts with argon2id passwords, short-lived JWT access tokens and rotating refresh tokens with reuse detection
 - Venues, events (draft → published → cancelled) and seat maps, with role-based access (user / admin)
+- **Seat holds under contention**: all-or-nothing orders held for 10 minutes, three interchangeable locking strategies (conditional UPDATE, `SELECT … FOR UPDATE`, Valkey lock + fencing token), idempotent `POST /v1/orders`, expiry worker with `SKIP LOCKED`
+- **Load tested**: 5,000 simultaneous buyers for 100 seats — 0 double-sold seats for every strategy ([ADR-0005](docs/adr/0005-seat-hold-strategy.md))
 - RFC 9457 error responses, cursor pagination, request IDs, structured logging, graceful shutdown
 - OpenAPI 3 spec with Swagger UI, enforced by contract tests
 

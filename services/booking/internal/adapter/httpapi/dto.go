@@ -29,7 +29,7 @@ type userResponse struct {
 }
 
 func toUserResponse(u domain.User) userResponse {
-	return userResponse{ID: u.ID, Email: u.Email, Role: string(u.Role), CreatedAt: u.CreatedAt}
+	return userResponse{ID: u.ID, Email: u.Email, Role: string(u.Role), CreatedAt: utc(u.CreatedAt)}
 }
 
 type tokenResponse struct {
@@ -46,7 +46,7 @@ func toTokenResponse(p app.TokenPair, now time.Time) tokenResponse {
 		TokenType:             "Bearer",
 		ExpiresIn:             int64(p.AccessExpiresAt.Sub(now).Seconds()),
 		RefreshToken:          p.RefreshToken,
-		RefreshTokenExpiresAt: p.RefreshExpiresAt,
+		RefreshTokenExpiresAt: utc(p.RefreshExpiresAt),
 	}
 }
 
@@ -64,7 +64,7 @@ type venueResponse struct {
 }
 
 func toVenueResponse(v domain.Venue) venueResponse {
-	return venueResponse{ID: v.ID, Name: v.Name, Address: v.Address, CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
+	return venueResponse{ID: v.ID, Name: v.Name, Address: v.Address, CreatedAt: utc(v.CreatedAt), UpdatedAt: utc(v.UpdatedAt)}
 }
 
 type eventDetailsRequest struct {
@@ -101,8 +101,8 @@ type eventResponse struct {
 func toEventResponse(e domain.Event) eventResponse {
 	return eventResponse{
 		ID: e.ID, VenueID: e.VenueID, Name: e.Name, Description: e.Description,
-		StartsAt: e.StartsAt, EndsAt: e.EndsAt, Currency: e.Currency, Status: string(e.Status),
-		PublishedAt: e.PublishedAt, CreatedAt: e.CreatedAt, UpdatedAt: e.UpdatedAt,
+		StartsAt: utc(e.StartsAt), EndsAt: utc(e.EndsAt), Currency: e.Currency, Status: string(e.Status),
+		PublishedAt: utcPtr(e.PublishedAt), CreatedAt: utc(e.CreatedAt), UpdatedAt: utc(e.UpdatedAt),
 	}
 }
 
@@ -132,10 +132,14 @@ type seatsResponse struct {
 	Items   []seatResponse `json:"items"`
 }
 
-func toSeatsResponse(eventID uuid.UUID, seats []domain.Seat) seatsResponse {
+// toSeatsResponse shows the effective status: a seat whose hold has expired is reported as available.
+func toSeatsResponse(eventID uuid.UUID, seats []domain.Seat, now time.Time) seatsResponse {
 	items := make([]seatResponse, len(seats))
 	for i, s := range seats {
-		items[i] = seatResponse{ID: s.ID, Section: s.Section, Row: s.Row, Number: s.Number, Price: s.PriceAmount, Status: string(s.Status)}
+		items[i] = seatResponse{
+			ID: s.ID, Section: s.Section, Row: s.Row, Number: s.Number, Price: s.PriceAmount,
+			Status: string(s.EffectiveStatus(now)),
+		}
 	}
 	return seatsResponse{EventID: eventID, Items: items}
 }
@@ -145,10 +149,55 @@ type listResponse[T any] struct {
 	NextCursor *string `json:"next_cursor"`
 }
 
+// utc normalizes timestamps for responses: the API always answers in UTC, whatever the
+// time zone the database driver used when scanning.
+func utc(t time.Time) time.Time { return t.UTC() }
+
+func utcPtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	u := t.UTC()
+	return &u
+}
+
 func mapSlice[S, T any](in []S, f func(S) T) []T {
 	out := make([]T, len(in))
 	for i, v := range in {
 		out[i] = f(v)
 	}
 	return out
+}
+
+type placeOrderRequest struct {
+	EventID uuid.UUID   `json:"event_id"`
+	SeatIDs []uuid.UUID `json:"seat_ids"`
+}
+
+type orderItemResponse struct {
+	SeatID uuid.UUID `json:"seat_id"`
+	Price  int64     `json:"price"`
+}
+
+type orderResponse struct {
+	ID          uuid.UUID           `json:"id"`
+	EventID     uuid.UUID           `json:"event_id"`
+	Status      string              `json:"status"`
+	Items       []orderItemResponse `json:"items"`
+	TotalAmount int64               `json:"total_amount"`
+	Currency    string              `json:"currency"`
+	ExpiresAt   time.Time           `json:"expires_at"`
+	CreatedAt   time.Time           `json:"created_at"`
+	UpdatedAt   time.Time           `json:"updated_at"`
+}
+
+func toOrderResponse(o domain.Order) orderResponse {
+	items := make([]orderItemResponse, len(o.Items))
+	for i, it := range o.Items {
+		items[i] = orderItemResponse{SeatID: it.SeatID, Price: it.PriceAmount}
+	}
+	return orderResponse{
+		ID: o.ID, EventID: o.EventID, Status: string(o.Status), Items: items, TotalAmount: o.TotalAmount,
+		Currency: o.Currency, ExpiresAt: utc(o.ExpiresAt), CreatedAt: utc(o.CreatedAt), UpdatedAt: utc(o.UpdatedAt),
+	}
 }

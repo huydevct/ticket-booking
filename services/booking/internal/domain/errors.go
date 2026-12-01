@@ -20,6 +20,7 @@ const (
 	KindConflict
 	KindUnauthenticated
 	KindForbidden
+	KindUnprocessable // well-formed but semantically unusable, e.g. idempotency key reused with another body
 )
 
 // Error is the single error type produced by the domain and application layers.
@@ -63,6 +64,7 @@ var (
 	ErrConflict        = &Error{Kind: KindConflict}
 	ErrUnauthenticated = &Error{Kind: KindUnauthenticated}
 	ErrForbidden       = &Error{Kind: KindForbidden}
+	ErrUnprocessable   = &Error{Kind: KindUnprocessable}
 )
 
 // NotFound reports that the named resource does not exist (or is not visible to the caller).
@@ -83,6 +85,11 @@ func Unauthenticated(msg string) error {
 // Forbidden reports that the caller is authenticated but not allowed to do this.
 func Forbidden(msg string) error {
 	return &Error{Kind: KindForbidden, Message: msg}
+}
+
+// Unprocessable reports a request that is well-formed but cannot be processed as sent.
+func Unprocessable(msg string) error {
+	return &Error{Kind: KindUnprocessable, Message: msg}
 }
 
 // Invalid reports a single invalid field.

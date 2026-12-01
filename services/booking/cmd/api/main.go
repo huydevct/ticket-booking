@@ -12,8 +12,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/authn"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/postgres"
+	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/valkey"
 	"github.com/huydevct/ticket-booking/services/booking/internal/config"
 	"github.com/huydevct/ticket-booking/services/booking/internal/platform/clock"
 	"github.com/huydevct/ticket-booking/services/booking/internal/platform/logx"
@@ -47,9 +50,21 @@ func run() error {
 	}
 	defer pool.Close()
 
+	var vk *redis.Client
+	if cfg.Valkey.URL != "" {
+		connectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		vk, err = valkey.Connect(connectCtx, cfg.Valkey.URL)
+		cancel()
+		if err != nil {
+			return err
+		}
+		defer vk.Close()
+	}
+
 	app, err := server.New(server.Deps{
 		Config:         cfg,
 		Pool:           pool,
+		Valkey:         vk,
 		Clock:          clock.System{},
 		Logger:         logger,
 		PasswordParams: authn.DefaultArgon2idParams,
@@ -70,7 +85,8 @@ func run() error {
 
 	serveErr := make(chan error, 1)
 	go func() {
-		logger.Info("booking-api listening", slog.String("addr", cfg.HTTP.Addr), slog.Bool("docs", cfg.DocsEnabled))
+		logger.Info("booking-api listening", slog.String("addr", cfg.HTTP.Addr), slog.Bool("docs", cfg.DocsEnabled),
+			slog.String("hold_strategy", app.Orders.HolderName()))
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 			serveErr <- err
 		}

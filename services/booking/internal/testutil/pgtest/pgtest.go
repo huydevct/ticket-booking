@@ -76,7 +76,7 @@ func Migrate(ctx context.Context, url string) error {
 
 // Reset deletes all data so each test starts from an empty database.
 func (db *DB) Reset(ctx context.Context) error {
-	_, err := db.Pool.Exec(ctx, `TRUNCATE users, refresh_tokens, venues, events, seats CASCADE`)
+	_, err := db.Pool.Exec(ctx, `TRUNCATE users, refresh_tokens, venues, events, seats, orders, order_items CASCADE`)
 	return err
 }
 

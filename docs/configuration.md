@@ -54,5 +54,25 @@ Override on the command line: `make migrate-up SERVICE=booking DB_URL=postgres:/
 | `HTTP_SHUTDOWN_TIMEOUT` | `20s` | | Max time to wait for in-flight requests during shutdown |
 | `LOG_LEVEL` | `info` | | `debug`, `info`, `warn`, `error` |
 | `DOCS_ENABLED` | `true` | | Serve Swagger UI at `/docs` and the spec at `/openapi.yaml` |
+| `HOLD_STRATEGY` | `conditional` | | How concurrent holds on a seat are serialized: `conditional`, `pessimistic` or `redis` ([ADR-0005](adr/0005-seat-hold-strategy.md)) |
+| `ORDER_HOLD_TTL` | `10m` | | How long placed orders hold their seats |
+| `VALKEY_URL` | — | for `redis` | `redis://host:port/db`. When set, the API connects at start-up and `/readyz` also pings Valkey. Removed from the environment after reading |
+| `SEAT_LOCK_TTL` | `5s` | | Lifetime of a Valkey seat lock (`redis` strategy); only bounds how long a crashed client blocks seats |
+
+### booking worker (`cmd/worker`)
+
+Reads the same `services/booking/.env` with `make run-worker`.
+
+| Variable | Default | Required | Description |
+|---|---|---|---|
+| `DATABASE_URL` | — | ✅ | Same database as the API |
+| `DATABASE_MAX_CONNS` | `10` | | Pool size |
+| `WORKER_INTERVAL` | `5s` | | Time between expiry rounds |
+| `WORKER_BATCH_SIZE` | `100` | | Orders expired per transaction (1–10000) |
+| `LOG_LEVEL` | `info` | | |
 
 Durations use Go syntax: `300ms`, `15s`, `10m`, `720h`.
+
+## Load test
+
+`loadtest/run.sh` (used by `make loadtest`) reads `USERS` (default 5000), `SEATS` (100), `DB_CONNS` (20) and `K6_IMAGE` (`grafana/k6:1.8.3`).
