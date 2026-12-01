@@ -1,0 +1,32 @@
+# Project-local tools & build output
+/bin/
+/dist/
+/coverage/
+*.test
+*.out
+*.prof
+
+# Secrets / local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+kubeconfig*
+
+# OpenTofu / Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+
+# Editors & OS
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+*.swp
+.DS_Store
+
+# Note: go.work and go.work.sum ARE committed in this monorepo (see docs/ROADMAP.md Phase 0).

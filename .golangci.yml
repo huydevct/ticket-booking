@@ -1,0 +1,64 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: standard # errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    - bodyclose       # HTTP response bodies must be closed
+    - contextcheck    # functions should receive context from caller
+    - errname         # sentinel errors ErrXxx, error types XxxError
+    - errorlint       # use errors.Is / errors.As, %w
+    - exhaustive      # switch over enums must be exhaustive
+    - gocritic
+    - gosec           # security issues
+    - misspell
+    - nilerr          # returning nil when err != nil
+    - noctx           # HTTP/SQL calls without context
+    - revive
+    - rowserrcheck    # sql rows.Err() checked
+    - sloglint        # consistent log/slog usage
+    - sqlclosecheck   # sql rows/stmt closed
+    - unconvert
+    - unparam
+    - usestdlibvars   # http.MethodGet instead of "GET", ...
+  settings:
+    errcheck:
+      check-type-assertions: true
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment # noisy; optimize struct layout only when profiling says so
+        - shadow
+    sloglint:
+      kv-only: false
+      attr-only: false
+      context: scope
+    exhaustive:
+      default-signifies-exhaustive: true
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - std-error-handling
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
+          - noctx
+          - unparam
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    gofumpt:
+      extra:
+        group-params: true   # func(a int, b int) -> func(a, b int)
+        clothe-returns: true # no naked returns with named results
+    goimports:
+      local-prefixes:
+        - github.com/huydevct/ticket-booking

@@ -2,6 +2,8 @@
 
 > Pet project rèn kỹ năng Go tầm **middle → senior**: xử lý tranh chấp ghế, payment/ledger, saga/outbox, realtime, observability, Docker/K8s, CI/CD GitOps, deploy **$0** sau domain Cloudflare.
 >
+> Documentation chia theo **chủ đề** (`README.md`, `docs/*.md`), không theo phase — mỗi phase cập nhật vào file chủ đề tương ứng (xem [development.md](development.md#documentation)).
+>
 > Cách dùng: tick `[x]` khi xong. Mỗi phase chỉ coi là xong khi đạt **"Xong khi"** và tự trả lời được **"Tự hỏi"**. Mỗi quyết định kiến trúc quan trọng ghi 1 ADR trong `docs/adr/`.
 
 **Tiến độ:** Phase 0 ☐ · 1 ☐ · 2 ☐ · 3 ☐ · 4 ☐ · 5 ☐ · 6 ☐ · 7 ☐ · 8 ☐ · 9 ☐ · 10 ☐
@@ -84,26 +86,70 @@ ticket-booking/
 ├── loadtest/
 ├── docs/{adr,runbooks}/
 ├── compose.yaml
-└── Taskfile.yml
+└── Makefile
 ```
 
 ---
 
 ## Phase 0 — Nền móng (~1 tuần)
 
-- [ ] Cài Go + VS Code extension, chạy `Go: Install/Update Tools`
-- [ ] Tạo repo GitHub (public), bật **secret scanning + push protection**
-- [ ] `go.work` + module `services/booking`
-- [ ] `Taskfile.yml` (hoặc Makefile): `up`, `down`, `lint`, `test`, `run`, `migrate`
-- [ ] `compose.yaml`: Postgres, Valkey, Redpanda (+ Redpanda Console)
-- [ ] `.golangci.yml`, `.editorconfig`, `.gitignore`
-- [ ] Template ADR trong `docs/adr/0000-template.md`, viết ADR-0001 "Modular monolith trước"
+- [x] Cài Go (1.27.4)
+- [ ] VS Code: cài extension Go, chạy `Go: Install/Update Tools`
+- [x] Tạo repo GitHub (public)
+- [ ] Bật **secret scanning + push protection** (Settings → Code security)
+- [x] `go.work` + module `services/booking` (`github.com/huydevct/ticket-booking/services/booking`)
+- [x] `Makefile`: `help`, `tools`, `up`, `down`, `nuke`, `lint`, `fmt`, `test`, `cover`, `build`, `run`, `migrate-*`
+- [x] Tool pin version, cài vào `./bin` (golangci-lint v2.15.0, goose v3.30.2, sqlc v1.31.1)
+- [x] `compose.yaml`: Postgres 18, Valkey 9.2, Redpanda 26.3 + Redpanda Console (có healthcheck)
+- [x] `.env.example`, `.golangci.yml`, `.editorconfig`, `.gitignore`
+- [x] Template ADR `docs/adr/0000-template.md`, ADR-0001 "Modular monolith trước"
+- [x] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
 
-**Xong khi:** clone về máy sạch, `task up && task test` chạy được.
+**Xong khi:** clone về máy sạch, `make up && make test` chạy được. ✅ (đã kiểm tra: 4 container healthy, `make lint` 0 issues, `make test` pass)
+
+**Lệnh thường dùng:**
+
+```bash
+make            # xem tất cả lệnh
+make tools      # cài tool pinned vào ./bin (lần đầu)
+make up         # bật Postgres :5432, Valkey :16379, Redpanda :19092, Console http://localhost:8080
+make check      # lint + test (giống CI)
+make migrate-create name=create_events   # Phase 1
+make down       # tắt (giữ data) — `make nuke` để xoá luôn data
+```
 
 **Tự hỏi:**
-- Vì sao commit `go.sum`? Có nên commit `go.work` không?
-- Khác nhau giữa `go mod tidy` và `go get`?
+
+- **Vì sao commit `go.sum`?**
+
+  > `go.sum` chứa **hash mật mã** (`h1:` = SHA-256) của nội dung từng phiên bản module và file `go.mod` của nó. Khi build, Go tải module về rồi so hash — lệch là dừng ngay. Nhờ vậy:
+  > - **Chống tráo code (supply-chain attack):** ai đó sửa lại tag `v1.2.3` trên GitHub thì build của bạn sẽ fail thay vì âm thầm dùng code lạ.
+  > - **Reproducible build:** máy bạn, máy người khác, CI đều build ra từ đúng cùng một mã nguồn.
+  > - Không commit thì CI chạy ở chế độ `-mod=readonly` sẽ lỗi `missing go.sum entry`.
+  >
+  > Lưu ý: `go.sum` **không phải lockfile chọn version** (khác `package-lock.json`). Version do `go.mod` quyết định qua thuật toán MVS (Minimal Version Selection); `go.sum` chỉ để **kiểm tra toàn vẹn**. Vì vậy nó có thể chứa nhiều dòng hơn số dependency thực dùng — bình thường. Không sửa tay.
+
+- **Có nên commit `go.work` không?**
+
+  > **Tuỳ loại repo.** Go team khuyên *không* commit `go.work` cho repo một module / thư viện, vì workspace ghi đè cách resolve dependency (dùng code local thay vì version trong `go.mod`) → build trên máy bạn pass nhưng người dùng module của bạn fail.
+  >
+  > **Trong project này: CÓ commit `go.work` (và `go.work.sum`)**, vì:
+  > - Đây là monorepo, các module (`booking`, `payment`, `realtime`, `pkg`) luôn được phát triển và deploy cùng nhau, không publish cho bên ngoài.
+  > - `make lint/test`, gopls và VS Code cần nó để hiểu toàn bộ repo.
+  >
+  > **Đánh đổi:** workspace có thể che giấu lỗi `go.mod` của từng module (ví dụ thiếu `require`). Khi có module dùng chung `pkg/`, ở Phase 8 CI nên thêm bước build từng module với `GOWORK=off` (module đó cần `replace` trỏ tới `../../pkg`) để chắc mỗi module tự đứng được.
+
+- **Khác nhau giữa `go mod tidy` và `go get`?**
+
+  > | | `go get <module>@<version>` | `go mod tidy` |
+  > |---|---|---|
+  > | Mục đích | **Thay đổi có chủ đích** một dependency: thêm / nâng / hạ / xoá (`@none`) | **Đồng bộ** `go.mod`/`go.sum` với import thực tế trong code |
+  > | Đầu vào | Tên module + version | Không nhận tham số — quét toàn bộ code (mọi OS/arch, cả file test) |
+  > | Tác động | Sửa requirement, có thể kéo theo nâng dependency gián tiếp (MVS) | Thêm module còn thiếu, **xoá module không dùng**, đánh dấu `// indirect`, bổ sung hash thiếu |
+  >
+  > - Từ Go 1.17, `go get` **không còn build/cài binary** → cài tool dùng `go install pkg@version` (như `make tools`). Từ Go 1.24 có thêm `go get -tool` để khai báo tool trong `go.mod`.
+  > - Quy trình chuẩn: `go get` để chọn version → viết code → `go mod tidy` để dọn.
+  > - Trong CI nên kiểm tra `go mod tidy -diff` (Go 1.23+) không ra diff, tức là ai đó quên chạy tidy.
 
 ---
 
@@ -132,6 +178,7 @@ ticket-booking/
 - [ ] Unit test domain (table-driven)
 - [ ] Integration test repository với testcontainers
 - [ ] `Clock` interface thay vì gọi thẳng `time.Now()`
+- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
 
 **Xong khi:** domain thuần Go, test xanh, API CRUD event/seat chạy được qua file `.http`.
 
@@ -153,6 +200,7 @@ ticket-booking/
 - [ ] Script k6: 5.000 VU tranh 100 ghế
 - [ ] Kiểm chứng **0 ghế bán trùng** bằng query đối chiếu
 - [ ] ADR so sánh 3 cách kèm số liệu (p95/p99, throughput, tỉ lệ conflict)
+- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
 
 **Xong khi:** có ADR + số liệu thật, chọn được 1 cách mặc định và giải thích được vì sao.
 
@@ -174,6 +222,7 @@ ticket-booking/
 - [ ] Circuit breaker
 - [ ] Reconciliation job đối soát với mock bank
 - [ ] gRPC interceptors: logging, metrics, recovery, auth nội bộ
+- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
 
 **Xong khi:** số dư luôn tính lại đúng từ ledger; test được kịch bản bank timeout.
 
@@ -192,6 +241,7 @@ ticket-booking/
 - [ ] Bảng trạng thái saga, xử lý timeout từng bước
 - [ ] Truyền trace context qua Kafka headers
 - [ ] Chọn partition key đúng để giữ thứ tự theo order
+- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
 
 **Xong khi:** kill payment giữa saga → hệ thống tự hồi phục về trạng thái nhất quán.
 
@@ -211,6 +261,7 @@ ticket-booking/
 - [ ] **Waiting room** ảo bằng Redis sorted set + token vào cửa
 - [ ] Rate limit per-user (token bucket trên Redis)
 - [ ] Test `-race` + `goleak`
+- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
 
 **Xong khi:** 2 replica realtime, client ở replica nào cũng nhận đúng cập nhật ghế.
 
@@ -229,6 +280,7 @@ ticket-booking/
 - [ ] Dashboard Grafana
 - [ ] `pprof` endpoint (chỉ nội bộ) + `go test -bench`
 - [ ] Tối ưu 1 điểm nóng, ghi số trước/sau vào ADR
+- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
 
 **Xong khi:** từ 1 request chậm, lần ra được span gây chậm trong Grafana.
 
@@ -248,6 +300,7 @@ ticket-booking/
 - [ ] Migration chạy bằng Job
 - [ ] Graceful shutdown khớp `terminationGracePeriodSeconds` + `preStop`
 - [ ] Postgres bằng **CloudNativePG**, Redpanda bằng Helm chart/operator
+- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
 
 **Xong khi:** `tilt up` dựng toàn bộ hệ thống trong kind, rolling update không rớt request.
 
@@ -280,6 +333,7 @@ ticket-booking/
 - [ ] Cache Go modules / build cache
 - [ ] Branch protection: bắt buộc CI xanh mới merge
 - [ ] GitHub Environment `prod` có required reviewer
+- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
 
 **Xong khi:** PR đỏ khi lint/test/vuln fail; merge vào main tự tạo image đã ký.
 
@@ -320,6 +374,7 @@ ticket-booking/
 - [ ] `argocd.<domain>` → chặn bằng Cloudflare Access
 - [ ] Cloudflare WAF + rate limit rule
 - [ ] (Tuỳ chọn) Frontend trên Cloudflare Pages
+- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
 
 **Xong khi:** merge PR → vài phút sau prod tự cập nhật, không thao tác tay; đã restore DB thành công 1 lần.
 
@@ -337,6 +392,7 @@ ticket-booking/
 - [ ] Runbooks: DB đầy, Kafka consumer lag, cert/tunnel down
 - [ ] README: sơ đồ, link ADR, kết quả benchmark, demo GIF, hướng dẫn chạy local
 - [ ] Viết bài blog tổng kết (tuỳ chọn)
+- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
 
 **Xong khi:** người lạ đọc README hiểu hệ thống trong 5 phút và chạy được local.
 
