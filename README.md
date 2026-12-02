@@ -11,12 +11,15 @@ many users competing for the same seat, consistent payments, asynchronous event 
 - Venues, events (draft → published → cancelled) and seat maps, with role-based access (user / admin)
 - **Seat holds under contention**: all-or-nothing orders held for 10 minutes, three interchangeable locking strategies (conditional UPDATE, `SELECT … FOR UPDATE`, Valkey lock + fencing token), idempotent `POST /v1/orders`, expiry worker with `SKIP LOCKED`
 - **Load tested**: 5,000 simultaneous buyers for 100 seats — 0 double-sold seats for every strategy ([ADR-0005](docs/adr/0005-seat-hold-strategy.md))
+- **Payment service over gRPC**: double-entry ledger enforced by the database, idempotent charges, retries with exponential backoff + jitter,
+  circuit breaker, deadline propagation, reconciliation against a fault-injecting mock bank — never charges twice ([docs/payments.md](docs/payments.md))
+- Service-to-service auth with short-lived JWTs, gRPC interceptors (logging, Prometheus metrics, recovery), `buf` lint + breaking-change checks
 - RFC 9457 error responses, cursor pagination, request IDs, structured logging, graceful shutdown
 - OpenAPI 3 spec with Swagger UI, enforced by contract tests
 
 ## Tech stack
 
-Go · PostgreSQL · Valkey · Redpanda (Kafka API) · Docker · Kubernetes (k3s) · GitHub Actions · Cloudflare
+Go · gRPC + Protobuf (buf) · PostgreSQL · Valkey · Redpanda (Kafka API) · Docker · Kubernetes (k3s) · GitHub Actions · Cloudflare
 
 ## Quick start
 
@@ -26,8 +29,11 @@ Requirements: Go 1.27+, Docker (Compose v2), make.
 make tools                                                   # install pinned dev tools into ./bin
 make up                                                      # start Postgres, Valkey, Redpanda
 cp services/booking/.env.example services/booking/.env       # local service config
-make migrate-up                                              # create the schema
-make run                                                     # booking API on http://localhost:8000
+cp services/payment/.env.example services/payment/.env
+make migrate-up && make db-create SERVICE=payment && make migrate-up SERVICE=payment
+make run-mockbank                                            # terminal 1: mock bank :9200
+make run SERVICE=payment                                     # terminal 2: payment gRPC :9090
+make run                                                     # terminal 3: booking API on http://localhost:8000
 ```
 
 Then open **http://localhost:8000/docs** (Swagger UI). Run the tests with `make check`.
@@ -41,7 +47,8 @@ Details: [docs/getting-started.md](docs/getting-started.md).
 | [Getting started](docs/getting-started.md) | Setup, running the code, running tests, troubleshooting |
 | [API](docs/api.md) | Endpoints, authentication, errors, pagination, Swagger |
 | [API flows](docs/api-flows.md) | Step by step: what each endpoint does inside (layers, SQL, transactions, errors) |
-| [Database](docs/database.md) | ER diagram, tables, constraints, indexes, queries, locking |
+| [Payments](docs/payments.md) | Payment service, gRPC API, ledger, bank resilience, reconciliation, mock bank |
+| [Database](docs/database.md) | ER diagram, tables, constraints, indexes, queries, locking (booking and payment databases) |
 | [Architecture](docs/architecture.md) | Components, layers, data model, key flows |
 | [Development](docs/development.md) | Repo layout, Make targets, code/test/migration/API/ADR conventions |
 | [Configuration](docs/configuration.md) | Environment variables and ports |

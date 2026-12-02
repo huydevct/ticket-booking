@@ -123,6 +123,45 @@ type SeatLocker interface {
 // ErrSeatsLocked is returned by SeatLocker.Lock when a seat is locked by someone else.
 var ErrSeatsLocked = errors.New("seats are locked")
 
+// PaymentStatus is the outcome of a charge as reported by the payment service.
+type PaymentStatus string
+
+// Payment statuses.
+const (
+	PaymentPending   PaymentStatus = "pending"
+	PaymentSucceeded PaymentStatus = "succeeded"
+	PaymentFailed    PaymentStatus = "failed"
+	PaymentRefunded  PaymentStatus = "refunded"
+)
+
+// ChargeRequest asks the payment service to charge a customer for an order.
+type ChargeRequest struct {
+	OrderID    uuid.UUID
+	CustomerID uuid.UUID
+	Amount     int64 // minor units
+	Currency   string
+}
+
+// PaymentResult is the outcome of a charge.
+type PaymentResult struct {
+	PaymentID     string
+	Status        PaymentStatus
+	FailureReason string // set when failed, e.g. "insufficient_funds"
+}
+
+// PaymentGateway is the payment service as seen by booking. Both calls are idempotent per order.
+type PaymentGateway interface {
+	// Charge charges the customer once per order. A declined charge is a result (status failed),
+	// not an error. ErrPaymentUnavailable means the outcome is not known yet.
+	Charge(ctx context.Context, req ChargeRequest) (PaymentResult, error)
+	// Refund returns the money of a succeeded charge.
+	Refund(ctx context.Context, orderID uuid.UUID) (PaymentResult, error)
+}
+
+// ErrPaymentUnavailable means the payment service (or the bank behind it) could not complete the
+// call in time; the charge may or may not have happened, and repeating it is safe.
+var ErrPaymentUnavailable = errors.New("payment unavailable")
+
 // Repositories groups every repository, bound either to the connection pool or to one transaction.
 type Repositories struct {
 	Users         UserRepository

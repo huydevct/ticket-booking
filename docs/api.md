@@ -34,7 +34,7 @@ The spec is the source of truth. End-to-end tests validate every real response a
 | GET | `/v1/events/{id}/seats` | optional | Seat map (expired holds are shown as `available`) |
 | POST | `/v1/orders` | user | Place an order: hold seats for 10 minutes (`Idempotency-Key` required) |
 | GET | `/v1/orders/{id}` | owner/admin | Get an order |
-| POST | `/v1/orders/{id}/confirm` | owner/admin | Pay for a pending order (simulated until the payment service exists) |
+| POST | `/v1/orders/{id}/confirm` | owner/admin | Pay for a pending order through the payment service |
 | POST | `/v1/orders/{id}/cancel` | owner/admin | Cancel a pending order, releasing its seats |
 
 ## Authentication
@@ -75,8 +75,10 @@ Every error uses [RFC 9457 Problem Details](https://www.rfc-editor.org/rfc/rfc94
 | 403 | Authenticated but missing the admin role |
 | 404 | Resource does not exist **or is not visible to you** (e.g. a draft event for non-admins) |
 | 409 | Valid request that conflicts with current state (duplicate email, editing a published event, seat already taken, …) |
+| 402 | Payment declined by the bank (`detail` carries the reason, e.g. `insufficient_funds`) |
 | 422 | Well-formed but unusable — `Idempotency-Key` reused with a different request |
 | 500 | Unexpected error; details are only in the server log, look it up by `request_id` |
+| 503 | A dependency is unavailable — for confirm: the payment outcome is not known yet. `Retry-After` says when to try again |
 
 Request bodies are limited to 1 MiB and must be a single JSON object.
 
@@ -87,8 +89,15 @@ Buying is a two-step flow:
 1. **Place an order** — `POST /v1/orders` with `{"event_id": "...", "seat_ids": ["...", "..."]}` (1–10 seats of one published event).
    The seats are **held** for you until `expires_at` (10 minutes) and the order is `pending`. Either every seat is held or none:
    if any seat is taken you get `409` naming the unavailable seats, and nothing is held.
-2. **Confirm** — `POST /v1/orders/{id}/confirm` before `expires_at`. The order becomes `confirmed` and its seats `sold`.
-   Until the payment service exists (Phase 3) this is a simulated, always-successful payment.
+2. **Confirm** — `POST /v1/orders/{id}/confirm` before `expires_at` (at least 30 s before). The order total is charged through the
+   payment service; on success the order becomes `confirmed` and its seats `sold`.
+   - `402` — declined; the order stays `pending`, so the buyer may retry until it expires.
+   - `503` + `Retry-After` — the bank did not give a clear answer. The order stays `pending`; **calling confirm again is safe**:
+     it reuses the same payment, so the buyer is never charged twice.
+   - `409` — the order expired or was cancelled while paying; the charge is refunded automatically.
+   - Confirming a `confirmed` order returns it again (`200`).
+
+   How payments work inside: [payments.md](payments.md).
 
 Or **cancel** (`POST /v1/orders/{id}/cancel`) to release the seats immediately. A pending order that is not confirmed in time
 becomes `expired` and its seats return to sale.

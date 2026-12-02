@@ -28,11 +28,14 @@ echo "==> seeding $USERS buyers and $SEATS seats"
 "${PSQL[@]}" -v users="$USERS" -v seats="$SEATS" < "$ROOT/loadtest/seed.sql"
 docker compose -f "$ROOT/compose.yaml" exec -T valkey valkey-cli FLUSHALL > /dev/null
 
+# The seat contention test never confirms orders, so the payment service need not run
+# (the gRPC connection is lazy); PAYMENT_ADDR only has to be set.
 echo "==> starting booking-api (HOLD_STRATEGY=$STRATEGY, DATABASE_MAX_CONNS=$DB_CONNS)"
 DATABASE_URL="postgres://booking:booking@localhost:5432/booking?sslmode=disable" \
 JWT_SECRET="$SECRET" \
 HOLD_STRATEGY="$STRATEGY" \
 VALKEY_URL="redis://localhost:16379/0" \
+PAYMENT_ADDR="localhost:9090" INTERNAL_AUTH_SECRET="$SECRET" \
 DATABASE_MAX_CONNS="$DB_CONNS" \
 LOG_LEVEL=warn DOCS_ENABLED=false \
   "$ROOT/dist/booking-api" > "$OUT/api-$STRATEGY.log" 2>&1 &

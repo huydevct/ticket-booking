@@ -15,6 +15,7 @@ Code map used below:
 | seat lock (redis strategy) | `internal/adapter/valkey/seatlock.go` |
 | domain | `internal/domain/*.go` |
 | repositories / SQL | `internal/adapter/postgres/repos.go`, `queries/*.sql` |
+| payment client | `internal/adapter/paymentgrpc/client.go` (calls the payment service, see [payments.md](payments.md)) |
 
 ---
 
@@ -433,14 +434,58 @@ Strategy comparison with load test numbers: [ADR-0005](adr/0005-seat-hold-strate
 
 ### `POST /v1/orders/{id}/confirm`
 
+Confirming = paying. The charge happens **outside** any database transaction; only the final state change is transactional.
+
+```mermaid
+sequenceDiagram
+    actor U as Buyer
+    participant B as booking-api
+    participant BDB as booking DB
+    participant P as payment-api
+    participant PDB as payment DB
+    participant K as bank
+    U->>B: POST /v1/orders/{id}/confirm
+    B->>BDB: GetOrder (owner/admin)
+    alt already confirmed
+        B-->>U: 200 (idempotent)
+    end
+    Note over B: pending? hold ends later than now + PAYMENT_MIN_HOLD_LEFT? else 409
+    B->>P: Charge(order_id, customer, amount) — deadline PAYMENT_TIMEOUT, service token, x-request-id
+    P->>PDB: INSERT payment pending ON CONFLICT (order_id) DO NOTHING / load existing
+    P->>PDB: StartPaymentAttempt (attempts+1)
+    P->>K: POST /v1/charges, Idempotency-Key = payment id (retry + jitter, breaker)
+    alt bank answered
+        K-->>P: succeeded / declined
+        P->>PDB: BEGIN lock payment, update status, post ledger (charge) COMMIT
+        P-->>B: Payment SUCCEEDED / FAILED
+    else outcome unknown (timeouts, 5xx, breaker open)
+        P-->>B: UNAVAILABLE (pushback -1) / DEADLINE_EXCEEDED — payment stays pending
+        B-->>U: 503 + Retry-After: 2 (order stays pending; safe to retry)
+    end
+    alt FAILED
+        B-->>U: 402 (failure reason in detail)
+    else SUCCEEDED
+        B->>BDB: BEGIN GetOrderForUpdate, Order.Confirm, SellOrderSeats, UpdateOrder COMMIT
+        B-->>U: 200 confirmed
+    end
+```
+
 | Step | Detail |
 |---|---|
-| 1 | Authenticated; transaction; `GetOrderForUpdate` locks the order row (404; not owner/admin → 404) |
-| 2 | `Order.Confirm`: must be `pending` and `now < expires_at` → else 409 (`order has expired`) |
-| 3 | `SellOrderSeats`: `UPDATE seats SET status='sold', held_until=NULL WHERE order_id=$1 AND status='held'` — must change exactly as many rows as the order has items, else 409 |
-| 4 | `UpdateOrder` → commit → `200` confirmed order |
+| 1 | Authenticated; `GetOrder` (404; not owner/admin → 404). `confirmed` → return it as is (200). Not `pending` → 409 |
+| 2 | Hold must last at least `PAYMENT_MIN_HOLD_LEFT` (30 s) more → else 409 (`too little time left on the hold`) |
+| 3 | `PaymentGateway.Charge` (gRPC, deadline `PAYMENT_TIMEOUT`). Same order ⇒ same payment ⇒ same bank idempotency key, so calling confirm again never charges twice |
+| 4 | `FAILED` → 402 `payment-required`. Unknown outcome → 503 with `Retry-After` |
+| 5 | `SUCCEEDED` → transaction: `GetOrderForUpdate`, `Order.Confirm` (pending and not expired), `SellOrderSeats` (`UPDATE seats SET status='sold' … WHERE order_id=$1 AND status='held'`, must match the item count), `UpdateOrder` → 200 |
+| 6 | Step 5 fails because the order expired or was cancelled while paying → **compensate**: `PaymentGateway.Refund` → 409. Refund error → `REFUND FAILED` logged at ERROR for an operator (saga in Phase 4). Another order confirming the same request concurrently is not a conflict — the confirmed order is returned without refunding |
 
-Simulated payment: Phase 3 replaces step 2–3 with a call to the payment service.
+| Status | When |
+|---|---|
+| 200 | Confirmed (now or before) |
+| 402 | Bank declined |
+| 404 | Not found / not yours |
+| 409 | Not pending, hold almost over, or expired during payment (money refunded) |
+| 503 + `Retry-After` | Payment outcome unknown or payment service unreachable |
 
 ### `POST /v1/orders/{id}/cancel`
 
@@ -474,6 +519,31 @@ sequenceDiagram
 
 ---
 
+## Payment service — reconciliation worker
+
+`services/payment/cmd/worker` runs every `RECONCILE_INTERVAL` (30 s). Full description: [payments.md › Reconciliation](payments.md#reconciliation-payment-worker).
+
+```mermaid
+sequenceDiagram
+    participant W as payment-worker
+    participant DB as payment DB
+    participant K as bank
+    W->>DB: ListStalePendingPayments (pending, updated_at <= now − grace)
+    loop each
+        W->>K: GET /v1/charges/{payment id}
+        alt found
+            W->>DB: settle (status + ledger, idempotent)
+        else not found and older than RECONCILE_ABANDON_AFTER
+            W->>DB: AbandonPayment (only if still untouched)
+        end
+    end
+    W->>K: GET /v1/charges?since=now − window
+    W->>DB: compare every charge with its payment (heal / report)
+    W->>DB: ledger checks (unbalanced, sum = 0, bank_clearing = succeeded payments)
+```
+
+---
+
 ## End-to-end scenario
 
 The typical admin flow, as exercised by `TestCatalogFlow` and `services/booking/api.http`:
@@ -495,7 +565,7 @@ sequenceDiagram
     Buyer->>API: POST /v1/orders (Idempotency-Key)
     API-->>Buyer: 201 pending order, seats held 10 min
     Buyer->>API: POST /v1/orders/{id}/confirm
-    API-->>Buyer: 200 confirmed, seats sold
+    API-->>Buyer: 200 confirmed (charged through the payment service), seats sold
 ```
 
-Real payment (payment service, saga) replaces the simulated confirm in Phases 3–4.
+Phase 4 turns the confirm hand-over between booking and payment into a saga with an outbox.

@@ -11,9 +11,9 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/huydevct/ticket-booking/pkg/logx"
 	"github.com/huydevct/ticket-booking/services/booking/internal/app"
 	"github.com/huydevct/ticket-booking/services/booking/internal/domain"
-	"github.com/huydevct/ticket-booking/services/booking/internal/platform/logx"
 )
 
 // statusRecorder captures the status code written by inner handlers.

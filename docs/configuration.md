@@ -27,10 +27,12 @@ Other fixed Redpanda ports: `18081` (schema registry), `18082` (HTTP proxy), `19
 
 | Variable | Default | Description |
 |---|---|---|
-| `SERVICE` | `booking` | Service targeted by `run`, `generate`, `build-bin` and `migrate-*` |
-| `DB_URL` | built from the `POSTGRES_*` variables | Connection string used by goose for migrations |
+| `SERVICE` | `booking` | Service targeted by `run`, `run-worker`, `generate`, `build-bin`, `db-create`, `psql` and `migrate-*` |
+| `DB_NAME` | `$(SERVICE)` | Database of that service (`booking`, `payment`) |
+| `DB_URL` | built from the `POSTGRES_*` variables and `DB_NAME` | Connection string used by goose for migrations |
+| `against` | `main` | Git branch `make proto-breaking` compares the protos with |
 
-Override on the command line: `make migrate-up SERVICE=booking DB_URL=postgres://...`.
+Override on the command line: `make migrate-up SERVICE=payment DB_URL=postgres://...`.
 
 ## Services
 
@@ -58,6 +60,10 @@ Override on the command line: `make migrate-up SERVICE=booking DB_URL=postgres:/
 | `ORDER_HOLD_TTL` | `10m` | | How long placed orders hold their seats |
 | `VALKEY_URL` | — | for `redis` | `redis://host:port/db`. When set, the API connects at start-up and `/readyz` also pings Valkey. Removed from the environment after reading |
 | `SEAT_LOCK_TTL` | `5s` | | Lifetime of a Valkey seat lock (`redis` strategy); only bounds how long a crashed client blocks seats |
+| `PAYMENT_ADDR` | — | ✅ | gRPC address of the payment service, e.g. `localhost:9090` or `dns:///payment:9090`. The connection is lazy: booking starts even when payment is down |
+| `PAYMENT_TIMEOUT` | `8s` | | Deadline of one `Charge`/`Refund` call, propagated to payment and the bank; must be shorter than `HTTP_WRITE_TIMEOUT` |
+| `PAYMENT_MIN_HOLD_LEFT` | `30s` | | Confirm refuses to start a payment when the hold ends sooner; must be shorter than `ORDER_HOLD_TTL` |
+| `INTERNAL_AUTH_SECRET` | — | ✅ | HMAC key for service tokens, **≥ 32 bytes**, same value as in the payment service. Removed from the environment after reading |
 
 ### booking worker (`cmd/worker`)
 
@@ -71,8 +77,71 @@ Reads the same `services/booking/.env` with `make run-worker`.
 | `WORKER_BATCH_SIZE` | `100` | | Orders expired per transaction (1–10000) |
 | `LOG_LEVEL` | `info` | | |
 
+### payment API (`cmd/api`)
+
+`services/payment/.env`, `make run SERVICE=payment`.
+
+| Variable | Default | Required | Description |
+|---|---|---|---|
+| `DATABASE_URL` | — | ✅ | The `payment` database. Removed from the environment after reading |
+| `DATABASE_MAX_CONNS` | `10` | | Pool size |
+| `INTERNAL_AUTH_SECRET` | — | ✅ | Verifies service tokens, **≥ 32 bytes**, shared with callers. Removed from the environment after reading |
+| `ALLOWED_CALLERS` | `booking` | | Comma-separated services allowed to call (`PERMISSION_DENIED` otherwise) |
+| `GRPC_ADDR` | `:9090` | | gRPC listen address |
+| `ADMIN_ADDR` | `:9091` | | HTTP `/metrics`, `/healthz`, `/readyz` |
+| `GRPC_REFLECTION` | `false` | | Enable gRPC server reflection (for `grpcurl`); `true` in `.env.example` |
+| `PAYMENT_MAX_CALL_DURATION` | `10s` | | Upper bound for one call when the caller sent no deadline (or a longer one) |
+| `SHUTDOWN_DELAY` | `0s` | | After SIGTERM, report `NOT_SERVING` this long before stopping |
+| `SHUTDOWN_TIMEOUT` | `20s` | | Max time for in-flight calls during `GracefulStop` |
+| `LOG_LEVEL` | `info` | | |
+| `BANK_URL` | — | ✅ | Base URL of the bank (`http://localhost:9200` for the mock bank) |
+| `BANK_ATTEMPT_TIMEOUT` | `2s` | | Timeout of one HTTP attempt |
+| `BANK_MAX_ATTEMPTS` | `4` | | Attempts per bank call (1 = no retry) |
+| `BANK_BACKOFF_INITIAL` | `100ms` | | First backoff cap; doubles per attempt, full jitter |
+| `BANK_BACKOFF_MAX` | `1s` | | Backoff cap |
+| `BANK_BREAKER_THRESHOLD` | `5` | | Consecutive failures that open the circuit |
+| `BANK_BREAKER_OPEN_TIMEOUT` | `10s` | | How long the circuit stays open before one probe |
+
+### payment worker (`cmd/worker`)
+
+Same `.env`, `make run-worker SERVICE=payment`. Uses `DATABASE_*`, `BANK_*` and `LOG_LEVEL` as above, plus:
+
+| Variable | Default | Description |
+|---|---|---|
+| `WORKER_ADMIN_ADDR` | `:9092` | HTTP `/metrics`, `/healthz`, `/readyz` |
+| `RECONCILE_INTERVAL` | `30s` | Time between reconciliation runs |
+| `RECONCILE_PENDING_GRACE` | `30s` | A pending payment untouched this long is looked up at the bank |
+| `RECONCILE_ABANDON_AFTER` | `1h` | A pending payment the bank does not know after this long becomes `failed/abandoned` |
+| `RECONCILE_WINDOW` | `24h` | How far back bank charges are compared |
+| `RECONCILE_BATCH_SIZE` | `100` | Stale pending payments handled per run |
+
+### mock bank (`cmd/mockbank`)
+
+Same `.env`, `make run-mockbank`. Faults can also be changed at runtime with `PUT /admin/faults` ([payments.md › Mock bank](payments.md#mock-bank)).
+
+| Variable | Default | Description |
+|---|---|---|
+| `MOCKBANK_ADDR` | `:9200` | Listen address |
+| `MOCKBANK_LATENCY_MIN`, `MOCKBANK_LATENCY_MAX` | `20ms`, `300ms` | Random processing delay |
+| `MOCKBANK_FAIL_BEFORE_RATE` | `0.10` | 503 without charging |
+| `MOCKBANK_FAIL_AFTER_RATE` | `0.05` | 500 **after** charging |
+| `MOCKBANK_HANG_RATE`, `MOCKBANK_HANG_DURATION` | `0.05`, `30s` | No answer **after** charging |
+| `MOCKBANK_DECLINE_ABOVE` | `50000000` | Larger amounts are declined (0 = never) |
+
+## Ports
+
+| Port | Process |
+|---|---|
+| 8000 | booking API |
+| 9090 | payment gRPC |
+| 9091 | payment API admin (`/metrics`, `/healthz`, `/readyz`) |
+| 9092 | payment worker admin |
+| 9200 | mock bank |
+| 5432, 16379, 19092, 8080 | Postgres, Valkey, Redpanda, Redpanda Console |
+
 Durations use Go syntax: `300ms`, `15s`, `10m`, `720h`.
 
 ## Load test
 
 `loadtest/run.sh` (used by `make loadtest`) reads `USERS` (default 5000), `SEATS` (100), `DB_CONNS` (20) and `K6_IMAGE` (`grafana/k6:1.8.3`).
+The load test only places orders; it starts booking with a dummy `PAYMENT_ADDR`, which is never called.

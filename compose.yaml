@@ -15,6 +15,8 @@ services:
       # Postgres 18+ images keep data under /var/lib/postgresql/<major>/docker,
       # so mount the parent directory (not /var/lib/postgresql/data).
       - postgres-data:/var/lib/postgresql
+      # creates the other service databases (payment) on first start
+      - ./compose/postgres/initdb.d:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s

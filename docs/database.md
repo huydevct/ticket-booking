@@ -1,10 +1,15 @@
 # Database
 
-The booking service owns one PostgreSQL 18 database. The schema is defined by goose migrations in
-[`services/booking/migrations/`](../services/booking/migrations/), and all SQL the service runs lives in
-[`internal/adapter/postgres/queries/`](../services/booking/internal/adapter/postgres/queries/) (compiled to Go by sqlc, see [ADR-0002](adr/0002-sqlc-pgx-instead-of-orm.md)).
+Each service owns one database on the same PostgreSQL 18 instance; no service reads another's tables.
 
-Inspect the local database with `make psql` (`\dt`, `\d+ events`, ...).
+| Database | Owner | Migrations | Queries |
+|---|---|---|---|
+| `booking` | booking | [`services/booking/migrations/`](../services/booking/migrations/) | [`services/booking/internal/adapter/postgres/queries/`](../services/booking/internal/adapter/postgres/queries/) |
+| `payment` | payment | [`services/payment/migrations/`](../services/payment/migrations/) | [`services/payment/internal/adapter/postgres/queries/`](../services/payment/internal/adapter/postgres/queries/) — see [Payment database](#payment-database) |
+
+SQL is compiled to Go by sqlc ([ADR-0002](adr/0002-sqlc-pgx-instead-of-orm.md)). Everything up to [Payment database](#payment-database) describes the `booking` database.
+
+Inspect a local database with `make psql` (booking) or `make psql SERVICE=payment` (`\dt`, `\d+ events`, ...).
 
 ## Entity-relationship diagram
 
@@ -363,6 +368,8 @@ Everything else runs as single statements on the pool (autocommit).
 | 2 | `00002_create_catalog.sql` | `venues`, `events`, `seats` |
 | 3 | `00003_create_orders.sql` | `orders`, `order_items`; adds `seats.order_id`, `held_until`, `fence_token` and the seat consistency checks |
 
+Payment migrations: see [Payment database › Migrations](#migrations-payment).
+
 Workflow and rules: [development.md › Database migrations](development.md#database-migrations).
 The same files are embedded into the binary (`migrations.FS`) and applied by the tests through the goose library.
 
@@ -400,8 +407,145 @@ WHERE status = ANY ('{published}') AND (starts_at, id) > ('2030-01-01', '0000000
 ORDER BY starts_at, id LIMIT 21;
 ```
 
+## Payment database
+
+Owned by the payment service ([payments.md](payments.md)). Created by `compose/postgres/initdb.d` on a fresh volume, or by
+`make db-create SERVICE=payment` on an existing one; migrated with `make migrate-up SERVICE=payment`.
+
+```mermaid
+erDiagram
+    payments ||--o{ ledger_transactions : "booked by"
+    ledger_transactions ||--|{ ledger_entries : "has ≥ 2"
+    ledger_accounts ||--o{ ledger_entries : "posted to"
+
+    payments {
+        uuid id PK "idempotency key at the bank"
+        uuid order_id UK "one payment per order"
+        uuid customer_id
+        bigint amount
+        text currency
+        text status
+        text failure_reason
+        text bank_charge_id
+        int attempts
+    }
+    ledger_accounts {
+        uuid id PK
+        text code "bank_clearing, ticket_sales"
+        text currency
+        text type
+    }
+    ledger_transactions {
+        uuid id PK
+        text kind "charge, refund"
+        uuid payment_id FK
+        text currency
+    }
+    ledger_entries {
+        bigint id PK
+        uuid transaction_id FK
+        uuid account_id FK
+        text currency
+        bigint amount "debit > 0, credit < 0"
+    }
+```
+
+### `payments`
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `uuid` PK | UUIDv7; also the `Idempotency-Key` sent to the bank |
+| `order_id` | `uuid` | The booking order (no FK — another database). `payments_order_id_key UNIQUE` makes `Charge` idempotent per order |
+| `customer_id` | `uuid` | The booking user |
+| `amount`, `currency` | `bigint`, `text` | Minor units, `1 … 10^15`; ISO 4217 |
+| `status` | `text` | `pending` / `succeeded` / `failed` / `refunded` |
+| `failure_reason` | `text` NULL | Set iff `failed` (`insufficient_funds`, `abandoned`, …) |
+| `bank_charge_id` | `text` NULL | Required once `succeeded` or `refunded` |
+| `attempts` | `int` | Calls made to the bank |
+| `created_at`, `updated_at` | `timestamptz` | `updated_at` is bumped by every attempt — reconciliation uses it to leave in-flight payments alone |
+
+| Constraint / index | Definition |
+|---|---|
+| `payments_amount_check` | `amount > 0 AND amount <= 10^15` |
+| `payments_currency_check` | `currency ~ '^[A-Z]{3}$'` |
+| `payments_status_check` | status in the four values |
+| `payments_failure_reason_check` | `(status = 'failed') = (failure_reason IS NOT NULL)` |
+| `payments_bank_charge_check` | `succeeded`/`refunded` ⇒ `bank_charge_id IS NOT NULL` |
+| `payments_pending_updated_at_idx` | `(updated_at) WHERE status = 'pending'` — stale pending payments for reconciliation |
+| `payments_created_at_idx` | `(created_at)` — settled payments in the reconciliation window |
+
+### `ledger_accounts`, `ledger_transactions`, `ledger_entries`
+
+| Table | Key columns | Constraints |
+|---|---|---|
+| `ledger_accounts` | `code`, `currency`, `type` (`asset`/`liability`/`equity`/`revenue`/`expense`) | `UNIQUE (code, currency)`; `UNIQUE (id, currency)` (target of the entries FK) |
+| `ledger_transactions` | `kind` (`charge`/`refund`), `payment_id` → `payments`, `currency` | `ledger_transactions_payment_id_kind_key UNIQUE (payment_id, kind)` — charged once, refunded once; `UNIQUE (id, currency)` |
+| `ledger_entries` | `transaction_id`, `account_id`, `currency`, `amount` (≠ 0) | FK `(transaction_id, currency)` and FK `(account_id, currency)` — an entry cannot mix currencies |
+
+Rules enforced by triggers:
+
+| Trigger | When | Rule |
+|---|---|---|
+| `ledger_transactions_balanced`, `ledger_entries_balanced` | `CONSTRAINT TRIGGER … DEFERRABLE INITIALLY DEFERRED` — at **commit** | The transaction has ≥ 2 entries summing to 0, else `check_violation` (constraint name `ledger_transaction_balanced`) |
+| `ledger_transactions_append_only`, `ledger_entries_append_only` | `BEFORE UPDATE OR DELETE` | Always fails with `restrict_violation`: corrections are new reversing transactions |
+
+`TRUNCATE` does not fire row triggers (the tests use it to reset); the production database role must not be granted `TRUNCATE`.
+
+View `ledger_account_balances` = every account with `SUM(amount)` and the entry count. Balances are never stored.
+
+### Queries (payment)
+
+| Query | Purpose |
+|---|---|
+| `InsertPaymentIfAbsent` | `INSERT … ON CONFLICT (order_id) DO NOTHING RETURNING *` — no row ⇒ load the existing payment (`GetPaymentByOrderID`) |
+| `StartPaymentAttempt` | `attempts + 1, updated_at = now WHERE status = 'pending'` — no row ⇒ settled concurrently |
+| `GetPaymentForUpdate` | Row lock while settling (status change + ledger posting in one transaction) |
+| `UpdatePayment` | Status, failure reason, bank charge ID |
+| `AbandonPayment` | `failed/abandoned WHERE status = 'pending' AND updated_at <= cutoff` — loses to a concurrent attempt |
+| `ListStalePendingPayments`, `ListSettledPaymentsSince` | Reconciliation inputs |
+| `ExpectedClearingBalances` | Sum of `succeeded` payments per currency (must equal `bank_clearing`) |
+| `GetLedgerAccountID`, `InsertLedgerAccountIfAbsent` | Account on first use. `DO NOTHING` + `SELECT`, **not** a no-op `DO UPDATE`, so posting never row-locks the hot `bank_clearing` account |
+| `InsertLedgerTransaction`, `InsertLedgerEntries` (`COPY`) | Posting |
+| `ListAccountBalances`, `CountUnbalancedTransactions` | Ledger checks |
+
+Error mapping: unique `ledger_transactions_payment_id_kind_key` → `app.ErrAlreadyPosted`; `ledger_transaction_balanced` → `domain.ErrUnbalanced`.
+
+<a id="migrations-payment"></a>
+### Migrations (payment)
+
+| Version | File | Creates |
+|---|---|---|
+| 1 | `00001_create_payments.sql` | `payments` |
+| 2 | `00002_create_ledger.sql` | `ledger_accounts`, `ledger_transactions`, `ledger_entries`, balance/append-only triggers, view `ledger_account_balances` |
+
+### Useful queries (payment)
+
+```sql
+-- Balances recomputed from the ledger
+SELECT code, currency, balance, entry_count FROM ledger_account_balances ORDER BY currency, code;
+
+-- Every transaction must sum to zero (must return no rows)
+SELECT transaction_id, sum(amount) FROM ledger_entries GROUP BY 1 HAVING sum(amount) <> 0;
+
+-- bank_clearing must equal the succeeded payments
+SELECT p.currency, sum(p.amount) AS succeeded, b.balance AS bank_clearing
+FROM payments p JOIN ledger_account_balances b ON b.code = 'bank_clearing' AND b.currency = p.currency
+WHERE p.status = 'succeeded' GROUP BY p.currency, b.balance;
+
+-- Payments whose outcome is still unknown
+SELECT id, order_id, attempts, updated_at FROM payments WHERE status = 'pending' ORDER BY updated_at;
+
+-- The books of one payment
+SELECT t.kind, a.code, e.amount FROM ledger_entries e
+JOIN ledger_transactions t ON t.id = e.transaction_id JOIN ledger_accounts a ON a.id = e.account_id
+WHERE t.payment_id = '<payment-id>' ORDER BY e.id;
+```
+
 ## Known gaps
 
 - Expired/revoked `refresh_tokens` rows are never purged — a cleanup job is planned once the service has workers.
 - Finished orders and their idempotency keys are kept forever — an archival/retention job is planned.
 - There is no per-user ticket limit yet; implementing one by "count then insert" would be exposed to write skew (see ROADMAP Phase 2).
+- Booking and payment are separate databases: "order confirmed" and "payment succeeded" are not one transaction. A refund compensates
+  when confirmation fails after payment; a saga with an outbox (Phase 4) will make that hand-over reliable.
+- Ledger balances are `SUM` over all entries; at large volume they will need periodic balance snapshots.

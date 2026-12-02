@@ -13,15 +13,19 @@ POSTGRES_USER     ?= booking
 POSTGRES_PASSWORD ?= booking
 POSTGRES_DB       ?= booking
 POSTGRES_PORT     ?= 5432
-DB_URL            ?= postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@localhost:$(POSTGRES_PORT)/$(POSTGRES_DB)?sslmode=disable
-
 SERVICE        ?= booking
+# Every service owns its database, named after the service (booking, payment).
+DB_NAME        ?= $(SERVICE)
+DB_URL         ?= postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@localhost:$(POSTGRES_PORT)/$(DB_NAME)?sslmode=disable
 MIGRATIONS_DIR := services/$(SERVICE)/migrations
 
 # Pinned tool versions — bump deliberately, never "latest".
 GOLANGCI_LINT_VERSION := v2.15.0
 GOOSE_VERSION         := v3.30.2
 SQLC_VERSION          := v1.31.1
+BUF_VERSION           := v1.75.0
+PROTOC_GEN_GO_VERSION := v1.36.12
+PROTOC_GEN_GO_GRPC_VERSION := v1.6.2
 
 # Tools are installed per-project into ./bin so every machine/CI uses the same versions.
 BIN_DIR := $(CURDIR)/bin
@@ -30,6 +34,7 @@ export PATH := $(BIN_DIR):$(PATH)
 GOLANGCI_LINT := $(BIN_DIR)/golangci-lint
 GOOSE         := $(BIN_DIR)/goose
 SQLC          := $(BIN_DIR)/sqlc
+BUF           := $(BIN_DIR)/buf
 
 # All Go modules in the workspace (go.work).
 MODULES := $(shell go list -m -f '{{.Dir}}' 2>/dev/null)
@@ -62,8 +67,25 @@ $(BIN_DIR)/.sqlc-$(SQLC_VERSION):
 	GOBIN=$(BIN_DIR) go install github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION)
 	@touch $@
 
+$(BIN_DIR)/.buf-$(BUF_VERSION):
+	@mkdir -p $(BIN_DIR) && rm -f $(BIN_DIR)/.buf-*
+	GOBIN=$(BIN_DIR) go install github.com/bufbuild/buf/cmd/buf@$(BUF_VERSION)
+	@touch $@
+
+$(BIN_DIR)/.protoc-gen-go-$(PROTOC_GEN_GO_VERSION):
+	@mkdir -p $(BIN_DIR) && rm -f $(BIN_DIR)/.protoc-gen-go-v*
+	GOBIN=$(BIN_DIR) go install google.golang.org/protobuf/cmd/protoc-gen-go@$(PROTOC_GEN_GO_VERSION)
+	@touch $@
+
+$(BIN_DIR)/.protoc-gen-go-grpc-$(PROTOC_GEN_GO_GRPC_VERSION):
+	@mkdir -p $(BIN_DIR) && rm -f $(BIN_DIR)/.protoc-gen-go-grpc-*
+	GOBIN=$(BIN_DIR) go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@$(PROTOC_GEN_GO_GRPC_VERSION)
+	@touch $@
+
+PROTO_TOOLS := $(BIN_DIR)/.buf-$(BUF_VERSION) $(BIN_DIR)/.protoc-gen-go-$(PROTOC_GEN_GO_VERSION) $(BIN_DIR)/.protoc-gen-go-grpc-$(PROTOC_GEN_GO_GRPC_VERSION)
+
 .PHONY: tools
-tools: $(BIN_DIR)/.golangci-lint-$(GOLANGCI_LINT_VERSION) $(BIN_DIR)/.goose-$(GOOSE_VERSION) $(BIN_DIR)/.sqlc-$(SQLC_VERSION) ## Install pinned dev tools into ./bin
+tools: $(BIN_DIR)/.golangci-lint-$(GOLANGCI_LINT_VERSION) $(BIN_DIR)/.goose-$(GOOSE_VERSION) $(BIN_DIR)/.sqlc-$(SQLC_VERSION) $(PROTO_TOOLS) ## Install pinned dev tools into ./bin
 
 # ---------------------------------------------------------------------------
 ##@ Local infrastructure (docker compose)
@@ -89,8 +111,15 @@ logs: ## Follow container logs (make logs s=redpanda)
 	docker compose logs -f $(s)
 
 .PHONY: psql
-psql: ## Open psql shell to the local database
-	docker compose exec postgres psql -U $(POSTGRES_USER) -d $(POSTGRES_DB)
+psql: ## Open psql on a service database (make psql SERVICE=payment)
+	docker compose exec postgres psql -U $(POSTGRES_USER) -d $(DB_NAME)
+
+.PHONY: db-create
+db-create: ## Create the service database if missing (make db-create SERVICE=payment)
+	@docker compose exec -T postgres psql -U $(POSTGRES_USER) -d postgres -tAc \
+		"SELECT 1 FROM pg_database WHERE datname = '$(DB_NAME)'" | grep -q 1 \
+		&& echo "database $(DB_NAME) exists" \
+		|| docker compose exec -T postgres createdb -U $(POSTGRES_USER) $(DB_NAME)
 
 # ---------------------------------------------------------------------------
 ##@ Development
@@ -106,22 +135,38 @@ run: ## Run a service API with services/<svc>/.env (make run SERVICE=booking)
 generate: $(BIN_DIR)/.sqlc-$(SQLC_VERSION) ## Generate code (sqlc) for a service
 	cd services/$(SERVICE) && $(SQLC) generate
 
+.PHONY: proto
+proto: $(PROTO_TOOLS) ## Lint .proto files and generate Go code into gen/go
+	$(BUF) lint
+	$(BUF) generate
+
+.PHONY: proto-breaking
+proto-breaking: $(BIN_DIR)/.buf-$(BUF_VERSION) ## Fail if .proto changes break compatibility with main (against=<git ref>)
+	$(BUF) breaking --against '.git#branch=$(or $(against),main)'
+
+.PHONY: run-mockbank
+run-mockbank: ## Run the mock bank used by the payment service (latency + random failures)
+	@test -f services/payment/.env || (echo "missing services/payment/.env — run: cp services/payment/.env.example services/payment/.env" && exit 1)
+	set -a && . ./services/payment/.env && set +a && go run ./services/payment/cmd/mockbank
+
 .PHONY: promote-admin
 promote-admin: ## Give a registered user the admin role (make promote-admin email=you@example.com)
 	@test -n "$(email)" || (echo "usage: make promote-admin email=<email>" && exit 1)
 	@# SQL goes through stdin because psql does not interpolate :'variables' in -c commands.
 	echo "UPDATE users SET role = 'admin', updated_at = now() WHERE email = lower(:'email') RETURNING email, role;" | \
-		docker compose exec -T postgres psql -U $(POSTGRES_USER) -d $(POSTGRES_DB) -v ON_ERROR_STOP=1 -v email="$(email)"
+		docker compose exec -T postgres psql -U $(POSTGRES_USER) -d booking -v ON_ERROR_STOP=1 -v email="$(email)"
 
 .PHONY: build
 build: ## Compile all modules (output discarded; see build-bin for binaries)
 	@for m in $(MODULES); do echo "==> build $$m"; (cd $$m && go build -o /dev/null ./...); done
 
 .PHONY: build-bin
-build-bin: ## Build a service binary into ./dist (make build-bin SERVICE=booking)
+build-bin: ## Build every binary of a service into ./dist (make build-bin SERVICE=payment -> dist/payment-api, ...)
 	@mkdir -p dist
-	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/$(SERVICE)-api ./services/$(SERVICE)/cmd/api
-	@echo "built dist/$(SERVICE)-api"
+	@for c in services/$(SERVICE)/cmd/*/; do \
+		name=$(SERVICE)-$$(basename $$c); \
+		CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/$$name ./$$c && echo "built dist/$$name"; \
+	done
 
 .PHONY: tidy
 tidy: ## go mod tidy for every module

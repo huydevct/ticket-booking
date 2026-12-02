@@ -12,13 +12,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/huydevct/ticket-booking/pkg/clock"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/authn"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/httpapi"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/postgres"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/valkey"
 	"github.com/huydevct/ticket-booking/services/booking/internal/app"
 	"github.com/huydevct/ticket-booking/services/booking/internal/config"
-	"github.com/huydevct/ticket-booking/services/booking/internal/platform/clock"
 )
 
 // Deps are the runtime dependencies of the server.
@@ -26,6 +26,7 @@ type Deps struct {
 	Config         config.Config
 	Pool           *pgxpool.Pool
 	Valkey         *redis.Client // nil when VALKEY_URL is not set
+	Payments       app.PaymentGateway
 	Clock          clock.Clock
 	Logger         *slog.Logger
 	PasswordParams authn.Argon2idParams
@@ -57,7 +58,9 @@ func New(d Deps) (*Server, error) {
 		return nil, fmt.Errorf("create auth service: %w", err)
 	}
 
-	orderCfg := app.OrderServiceConfig{HoldTTL: d.Config.Orders.HoldTTL}
+	orderCfg := app.OrderServiceConfig{
+		HoldTTL: d.Config.Orders.HoldTTL, Payments: d.Payments, MinHoldLeft: d.Config.Payment.MinHoldLeft,
+	}
 	switch d.Config.Orders.HoldStrategy {
 	case app.StrategyConditional:
 		orderCfg.Holder = app.ConditionalHolder{}

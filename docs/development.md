@@ -8,15 +8,24 @@ Working conventions for this repo. For setup and running, see [getting-started.m
 ticket-booking/
 ├── go.work                     # Go workspace — lists every module
 ├── services/
-│   └── booking/                # booking service module
-│       ├── cmd/api/            # HTTP API entrypoint
-│       ├── cmd/worker/         # background worker entrypoint
-│       ├── api/openapi.yaml    # HTTP contract
-│       ├── internal/           # domain, app, adapters, ... (see architecture.md)
-│       ├── migrations/         # goose SQL migrations
-│       ├── sqlc.yaml           # sqlc configuration
-│       ├── api.http            # manual requests (REST Client)
-│       └── .env.example        # service config template
+│   ├── booking/                # booking service module
+│   │   ├── cmd/api/            # HTTP API entrypoint
+│   │   ├── cmd/worker/         # background worker entrypoint
+│   │   ├── api/openapi.yaml    # HTTP contract
+│   │   ├── internal/           # domain, app, adapters, ... (see architecture.md)
+│   │   ├── migrations/         # goose SQL migrations
+│   │   ├── sqlc.yaml           # sqlc configuration
+│   │   ├── api.http            # manual requests (REST Client)
+│   │   └── .env.example        # service config template
+│   └── payment/                # payment service module
+│       ├── cmd/{api,worker,mockbank}/
+│       ├── internal/           # domain, app, adapters, resilience, mockbank, ...
+│       ├── migrations/, sqlc.yaml, .env.example
+├── proto/                      # Protobuf contracts (payment/v1/payment.proto)
+├── gen/go/                     # module: Go code generated from proto/ (committed, do not edit)
+├── pkg/                        # module: shared infrastructure (logx, clock, svcauth, grpcx)
+├── buf.yaml, buf.gen.yaml      # buf lint/breaking rules, code generation
+├── compose/postgres/initdb.d/  # SQL run on a fresh Postgres volume (creates the payment database)
 ├── docs/                       # documentation + ADRs
 ├── loadtest/                   # k6 seat contention test (seed, script, verification)
 ├── compose.yaml                # local infrastructure
@@ -35,12 +44,16 @@ Run `make` (or `make help`) for the full list.
 |---|---|---|
 | Tools | `tools` | Install pinned tools into `./bin` |
 | Infrastructure | `up` / `down` / `nuke` | Start / stop / stop and delete data |
-| | `ps`, `logs s=<svc>`, `psql` | Status, logs, open a psql shell |
+| | `ps`, `logs s=<svc>`, `psql [SERVICE=<svc>]` | Status, logs, open a psql shell on the service's database |
+| | `db-create SERVICE=<svc>` | Create the service's database if it does not exist (needed for `payment` on a volume created before Phase 3) |
 | Dev | `run SERVICE=<svc>` | Run a service's API with `services/<svc>/.env` |
-| | `run-worker SERVICE=<svc>` | Run the background worker with `services/<svc>/.env` |
+| | `run-worker SERVICE=<svc>` | Run the background worker with `services/<svc>/.env` (booking: expiry, payment: reconciliation) |
+| | `run-mockbank` | Run the mock bank with `services/payment/.env` |
+| Proto | `proto` | `buf lint` + regenerate `gen/go` |
+| | `proto-breaking [against=<branch>]` | Fail on backwards-incompatible proto changes compared with `main` |
 | | `generate SERVICE=<svc>` | Regenerate sqlc code |
 | | `promote-admin email=<x>` | Give a registered user the admin role |
-| | `build`, `build-bin`, `tidy` | Compile all / build a binary into `dist/` / `go mod tidy` all |
+| | `build`, `build-bin SERVICE=<svc>`, `tidy` | Compile all / build every `cmd/*` of a service into `dist/<svc>-<cmd>` / `go mod tidy` all |
 | Quality | `fmt`, `lint`, `test`, `test-unit`, `cover`, `check` | Format, lint, all tests, unit tests only, coverage, lint + test |
 | Migrations | `migrate-create name=<x>`, `migrate-up`, `migrate-down`, `migrate-status` | Manage migrations (goose) |
 | Load test | `loadtest strategy=<s>`, `loadtest-all` | k6 seat contention test (**wipes the local DB**) |
@@ -55,10 +68,39 @@ Run `make` (or `make help`) for the full list.
 | golangci-lint | v2.15.0 | Linting + formatting |
 | goose | v3.30.2 | Database migrations (CLI via Make, library in tests) |
 | sqlc | v1.31.1 | Generating type-safe Go code from SQL |
+| buf | v1.75.0 | Protobuf lint, breaking-change detection, code generation |
+| protoc-gen-go / protoc-gen-go-grpc | v1.36.12 / v1.6.2 | buf plugins (run locally from `./bin`, no remote plugins) |
 
 Versions are pinned in the `Makefile`. To upgrade, change the `*_VERSION` variable and run `make tools` — the tool reinstalls automatically thanks to the `bin/.<tool>-<version>` stamp file.
 
 Key libraries of the booking service: `pgx/v5` (Postgres driver), `go-redis/v9` (Valkey), `golang-jwt/jwt/v5`, `x/crypto/argon2`, `google/uuid` (UUIDv7), `caarlos0/env` (config), `testcontainers-go` and `kin-openapi` (tests only). Load tests use k6 in Docker (`grafana/k6`).
+The payment service adds `google.golang.org/grpc`, `google.golang.org/protobuf` and `prometheus/client_golang`; `go.uber.org/goleak` checks tests leak no goroutines.
+
+## Protobuf and gRPC
+
+Contracts live in `proto/<service>/v<N>/*.proto`; the generated Go code is in the `gen/go` module and is **committed**, so building
+never needs buf.
+
+```bash
+make proto                    # buf lint (STANDARD rules) + buf generate → gen/go
+make proto-breaking           # compare with the main branch (FILE rules)
+make proto-breaking against=my-branch
+```
+
+Rules:
+
+- Never change the type or number of an existing field, never reuse a removed number — mark it `reserved`. Renames also break JSON clients.
+- New fields are fine; old clients ignore them.
+- A breaking change means a new package version (`payment.v2`) served next to `v1` until every caller has moved.
+- `make proto-breaking` needs the protos to exist on the branch it compares with: on the first commit that adds `proto/` it fails with
+  "had no .proto files" — expected; it works from then on.
+
+Services share infrastructure code through the `pkg` module (`pkg/grpcx` interceptors and metrics, `pkg/svcauth` service tokens,
+`pkg/logx`, `pkg/clock`). Business logic never goes into `pkg`.
+
+## Repository security
+
+GitHub **secret scanning** and **push protection** are enabled (Settings → Code security): a push containing a recognised secret (API key, token, …) is rejected before it reaches the repository. This is a safety net, not a substitute for discipline — real secrets live only in git-ignored `.env` files (see [configuration.md](configuration.md)). If a push is blocked, remove the secret from the commit (amend/rebase) instead of bypassing the block, and rotate the secret if it was ever pushed.
 
 ## Adding a new module / service
 
@@ -69,6 +111,15 @@ go work use ./services/<name>
 ```
 
 The new module is picked up by `make lint/test/build` automatically.
+
+To use the shared modules, require them with a `replace` so the module also builds outside the workspace:
+
+```
+require github.com/huydevct/ticket-booking/pkg v0.0.0
+replace github.com/huydevct/ticket-booking/pkg => ../../pkg
+```
+
+A service with its own database: add `CREATE DATABASE <name>;` to `compose/postgres/initdb.d/` and run `make db-create SERVICE=<name>`.
 
 ## Code style
 
@@ -96,10 +147,12 @@ The new module is picked up by `make lint/test/build` automatically.
 
 | Kind | Where | Needs Docker | What it covers |
 |---|---|---|---|
-| Unit | `internal/domain`, `internal/adapter/authn`, `internal/config` | No | Business rules, crypto, config parsing — table-driven |
+| Unit | `internal/domain`, `internal/adapter/authn`, `internal/config`; payment `internal/resilience`, `internal/mockbank`, `internal/adapter/bank`; `pkg/*` | No | Business rules, crypto, config parsing, retry/backoff/breaker (fake clock), bank client against the mock bank, interceptors — table-driven |
 | Integration | `internal/adapter/postgres` | Yes | Repositories against a real PostgreSQL (constraints, locking, pagination, rollback, fencing) |
 | Integration | `internal/adapter/valkey` | Yes | Seat lock scripts against a real Valkey (all-or-nothing, fencing tokens, stale unlock, 50 concurrent lockers) |
-| End-to-end + contract | `internal/e2e` | Yes | The whole app over HTTP; every response is validated against `api/openapi.yaml`. Includes concurrent seat contention for **all three hold strategies** and parallel expiry workers |
+| Integration | payment `internal/adapter/postgres` | Yes | Ledger constraints enforced by the database (unbalanced, single entry, currency mix, append-only), idempotent payment creation |
+| End-to-end + contract | booking `internal/e2e` | Yes | The whole app over HTTP; every response is validated against `api/openapi.yaml`. Includes concurrent seat contention for **all three hold strategies**, parallel expiry workers, and confirm against a fake payment gRPC server (declines, unavailability, pushback, deadlines, compensation) |
+| End-to-end | payment `internal/e2e` | Yes | Real gRPC server + mock bank: charge/replay/refund, bank timeout + reconciliation, deadline propagation, circuit breaker, service auth, ledger consistency under random failures |
 | Load | `loadtest/` | Yes | k6: thousands of simultaneous buyers; correctness verified with SQL afterwards (see below) |
 
 - Always run with `-race`. `make test-unit` (`-short`) skips the Docker-based packages.
@@ -157,6 +210,7 @@ Docs are organized **by topic**, not by phase. When code changes, update the mat
 |---|---|
 | New/changed endpoint, auth or error behaviour | `api.md`, `api-flows.md`, `services/<svc>/api/openapi.yaml` |
 | New/changed table, column, constraint, index or query | `database.md` |
+| Payment flow, gRPC contract, ledger, bank behaviour | `payments.md`, `proto/` (+ `make proto`) |
 | New service, infrastructure component, layer or data flow | `architecture.md` |
 | New/changed environment variable or port | `configuration.md` (+ `.env.example`) |
 | New Make target, tool or convention | `development.md` |

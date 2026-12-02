@@ -1,0 +1,90 @@
+syntax = "proto3";
+
+package payment.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/huydevct/ticket-booking/gen/go/payment/v1;paymentv1";
+
+// PaymentService charges customers for orders and keeps the double-entry ledger.
+//
+// Every call requires a service token (metadata "authorization: Bearer <jwt>").
+// All money amounts are integers in the currency's minor unit (VND has none, USD has cents).
+service PaymentService {
+  // Charge charges the customer for an order.
+  //
+  // Idempotent per order_id: calling it again (e.g. after a timeout) never charges twice.
+  // It returns the payment with its outcome, including a declined charge (status FAILED);
+  // errors are only returned when the outcome is not known yet:
+  //   UNAVAILABLE       the bank could not be reached; the payment stays PENDING — retry later.
+  //   DEADLINE_EXCEEDED the call ran out of time; the payment stays PENDING — retry later.
+  //   FAILED_PRECONDITION the order was already charged with a different customer or amount.
+  rpc Charge(ChargeRequest) returns (ChargeResponse);
+
+  // Refund returns the money of a succeeded payment. Idempotent: refunding twice is a no-op.
+  //   FAILED_PRECONDITION the payment is not in a refundable state (PENDING or FAILED).
+  rpc Refund(RefundRequest) returns (RefundResponse);
+
+  // GetPayment returns the payment of an order. NOT_FOUND if the order was never charged.
+  rpc GetPayment(GetPaymentRequest) returns (GetPaymentResponse);
+}
+
+// Money is an amount in the minor unit of an ISO 4217 currency.
+message Money {
+  int64 amount = 1;
+  string currency = 2;
+}
+
+// PaymentStatus is the lifecycle state of a payment.
+//
+//   PENDING ──bank ok──▶ SUCCEEDED ──refund──▶ REFUNDED
+//      └────declined───▶ FAILED
+enum PaymentStatus {
+  PAYMENT_STATUS_UNSPECIFIED = 0;
+  // The outcome is not known yet (not sent, in flight, or the bank did not answer).
+  PAYMENT_STATUS_PENDING = 1;
+  PAYMENT_STATUS_SUCCEEDED = 2;
+  // Final: the bank declined the charge, or it was abandoned without reaching the bank.
+  PAYMENT_STATUS_FAILED = 3;
+  PAYMENT_STATUS_REFUNDED = 4;
+}
+
+message Payment {
+  string id = 1;
+  string order_id = 2;
+  string customer_id = 3;
+  Money amount = 4;
+  PaymentStatus status = 5;
+  // Set when status is FAILED, e.g. "insufficient_funds" or "abandoned".
+  string failure_reason = 6;
+  google.protobuf.Timestamp created_at = 7;
+  google.protobuf.Timestamp updated_at = 8;
+}
+
+message ChargeRequest {
+  // UUID of the order; also the idempotency key.
+  string order_id = 1;
+  // UUID of the customer (booking user).
+  string customer_id = 2;
+  Money amount = 3;
+}
+
+message ChargeResponse {
+  Payment payment = 1;
+}
+
+message RefundRequest {
+  string order_id = 1;
+}
+
+message RefundResponse {
+  Payment payment = 1;
+}
+
+message GetPaymentRequest {
+  string order_id = 1;
+}
+
+message GetPaymentResponse {
+  Payment payment = 1;
+}

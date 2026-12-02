@@ -1,0 +1,9 @@
+# Code generation for `make proto`. Plugins are the pinned binaries in ./bin (no network needed).
+version: v2
+plugins:
+  - local: protoc-gen-go
+    out: gen/go
+    opt: paths=source_relative
+  - local: protoc-gen-go-grpc
+    out: gen/go
+    opt: paths=source_relative

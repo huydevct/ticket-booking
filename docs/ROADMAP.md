@@ -6,7 +6,7 @@
 >
 > Cách dùng: tick `[x]` khi xong. Mỗi phase chỉ coi là xong khi đạt **"Xong khi"** và tự trả lời được **"Tự hỏi"**. Mỗi quyết định kiến trúc quan trọng ghi 1 ADR trong `docs/adr/`.
 
-**Tiến độ:** Phase 0 ☐ · 1 ☑ · 2 ☑ · 3 ☐ · 4 ☐ · 5 ☐ · 6 ☐ · 7 ☐ · 8 ☐ · 9 ☐ · 10 ☐
+**Tiến độ:** Phase 0 ☑ · 1 ☑ · 2 ☑ · 3 ☑ · 4 ☐ · 5 ☐ · 6 ☐ · 7 ☐ · 8 ☐ · 9 ☐ · 10 ☐
 
 ---
 
@@ -94,9 +94,9 @@ ticket-booking/
 ## Phase 0 — Nền móng (~1 tuần)
 
 - [x] Cài Go (1.27.4)
-- [ ] VS Code: cài extension Go, chạy `Go: Install/Update Tools`
+- [x] VS Code: cài extension Go, chạy `Go: Install/Update Tools`
 - [x] Tạo repo GitHub (public)
-- [ ] Bật **secret scanning + push protection** (Settings → Code security)
+- [x] Bật **secret scanning + push protection** (Settings → Code security)
 - [x] `go.work` + module `services/booking` (`github.com/huydevct/ticket-booking/services/booking`)
 - [x] `Makefile`: `help`, `tools`, `up`, `down`, `nuke`, `lint`, `fmt`, `test`, `cover`, `build`, `run`, `migrate-*`
 - [x] Tool pin version, cài vào `./bin` (golangci-lint v2.15.0, goose v3.30.2, sqlc v1.31.1)
@@ -269,22 +269,47 @@ make down       # tắt (giữ data) — `make nuke` để xoá luôn data
 
 ## Phase 3 — Payment service + gRPC (~2 tuần)
 
-- [ ] Tách `services/payment`, DB riêng
-- [ ] Proto + `buf lint` / `buf breaking`
-- [ ] **Double-entry ledger** (`accounts`, `transactions`, `entries`; tổng entries = 0; không UPDATE số dư trực tiếp)
-- [ ] Mock bank: latency ngẫu nhiên + ~20% lỗi
-- [ ] Deadline propagation qua `context`
-- [ ] Retry exponential backoff + jitter (chỉ với lỗi retryable)
-- [ ] Circuit breaker
-- [ ] Reconciliation job đối soát với mock bank
-- [ ] gRPC interceptors: logging, metrics, recovery, auth nội bộ
-- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
+- [x] Tách `services/payment`, DB riêng (`payment` trên cùng instance Postgres) — [ADR-0007](adr/0007-payment-service-grpc.md)
+- [x] Proto + `buf lint` / `buf breaking` (`proto/payment/v1/payment.proto`, code sinh ở module `gen/go`, `make proto`, `make proto-breaking`)
+- [x] **Double-entry ledger** (`accounts`, `transactions`, `entries`; tổng entries = 0; không UPDATE số dư trực tiếp) — DB tự cưỡng chế bằng deferred constraint trigger, FK ghép tiền tệ, trigger append-only — [ADR-0008](adr/0008-double-entry-ledger.md)
+- [x] Mock bank: latency ngẫu nhiên + ~20% lỗi (10% lỗi trước khi xử lý, 5% lỗi *sau* khi xử lý, 5% treo *sau* khi xử lý); đổi lỗi lúc đang chạy qua `PUT /admin/faults`
+- [x] Deadline propagation qua `context` (HTTP → gRPC `grpc-timeout` → HTTP tới bank; có test chứng minh bank không xử lý request đã quá hạn)
+- [x] Retry exponential backoff + jitter (chỉ với lỗi retryable) — full jitter, không ngủ quá deadline, retry ở **một** tầng (pushback `-1`)
+- [x] Circuit breaker (closed → open → half-open, một probe, bỏ qua kết quả cũ theo generation)
+- [x] Reconciliation job đối soát với mock bank (`cmd/worker`: settle `pending`, chữa trạng thái theo bank, báo orphan/mismatch, kiểm ledger) — [ADR-0009](adr/0009-payment-resilience.md)
+- [x] gRPC interceptors: logging, metrics (Prometheus `/metrics`), recovery, auth nội bộ (JWT service token, `pkg/grpcx`, `pkg/svcauth`)
+- [x] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
 
-**Xong khi:** số dư luôn tính lại đúng từ ledger; test được kịch bản bank timeout.
+**Xong khi:** số dư luôn tính lại đúng từ ledger; test được kịch bản bank timeout. ✅
+- `TestLedgerStaysConsistentUnderChaos`: 60 order đồng thời, bank lỗi ngẫu nhiên, có refund → `bank_clearing` = số tiền bank thực giữ, ledger tổng = 0, đối soát không có phát hiện nào cần người xử lý.
+- `TestBankTimeout`: bank trừ tiền rồi treo → `Charge` timeout, payment `pending` → đối soát (hoặc gọi lại `Charge`) settle đúng một lần.
+- Chạy thật 4 process (mock bank, payment API, worker, booking API): confirm 200 / declined 402 / bank treo 503 rồi worker settle → confirm lại 200 / bank chết → breaker mở, 503 sau ~8ms.
 
 **Tự hỏi:**
-- Gọi bank timeout — tiền đã trừ chưa? Làm sao biết chắc?
-- Lỗi nào được retry, lỗi nào không? Vì sao cần jitter?
+- **Gọi bank timeout — tiền đã trừ chưa? Làm sao biết chắc?**
+
+  > **Không biết** — và không được đoán. Timeout chỉ nói "tôi không nhận được câu trả lời", không nói "bank không làm". Bank có thể (a) chưa nhận request, (b) đang xử lý, (c) đã trừ tiền nhưng câu trả lời bị mất. Mock bank mô phỏng đúng (c) (`hang_rate`, `fail_after_rate`).
+  >
+  > Cách biết chắc:
+  > 1. **Ghi lại ý định trước khi gọi**: bản ghi payment `pending` được tạo *trước* lời gọi bank, nên dù process chết vẫn còn dấu vết để kiểm tra.
+  > 2. **Idempotency key** (= `payment.id`) cho mọi lời gọi: gửi lại cùng key thì bank trả lại *đúng charge cũ* thay vì trừ lần hai. Vì thế cách đơn giản nhất để biết là **hỏi lại bằng cùng key** — retry `Charge` (booking: gọi lại confirm) hoặc `GET /v1/charges/{key}`.
+  > 3. Trong lúc chưa biết: payment giữ **`pending`**, API trả `UNAVAILABLE` → booking trả **503 + Retry-After**, order vẫn `pending` (không giao vé, không huỷ).
+  > 4. **Đối soát** (`cmd/worker`) là lưới an toàn cuối: hỏi bank về mọi payment `pending` cũ, và so *toàn bộ* danh sách charge của bank với bảng payments. Bank là nguồn sự thật về việc tiền đã đi hay chưa: thấy charge thì settle (kể cả payment đã bị đánh `failed/abandoned` → sửa thành `succeeded`); không thấy sau `RECONCILE_ABANDON_AFTER` mới coi là thất bại.
+  > 5. Ghi kết quả bằng context **tách khỏi việc huỷ** của bên gọi: nếu bank trả lời "đã trừ" đúng lúc client timeout, vẫn phải ghi vào DB.
+  >
+  > Có test cho cả hai đường: `TestBankTimeout/reconciliation…` và `TestBankTimeout/retrying…` (bank chỉ có đúng 1 charge).
+
+- **Lỗi nào được retry, lỗi nào không? Vì sao cần jitter?**
+
+  > Nguyên tắc: retry khi lỗi **tạm thời** *và* thao tác **an toàn để lặp lại** (idempotent). Nhờ idempotency key, mọi lời gọi bank đều an toàn để lặp, nên chỉ còn câu hỏi "lỗi có tạm thời không":
+  >
+  > | Retry | Không retry |
+  > |---|---|
+  > | 5xx, lỗi mạng, timeout của một attempt, 409 "đang xử lý cùng key", 429 | 2xx, **402 declined** (đã có kết quả — retry cũng bị từ chối), 404, 4xx khác (request của mình sai → retry vô ích), **deadline của bên gọi đã hết**, circuit breaker đang mở |
+  >
+  > Thêm hai quy tắc: (1) **không ngủ quá deadline** — nếu lần chờ tiếp theo vượt quá thời gian còn lại thì trả lỗi ngay; (2) **retry ở một tầng**: payment đã retry bank nên trả `UNAVAILABLE` kèm `grpc-retry-pushback-ms: -1` để client gRPC của booking không retry chồng lên (nếu không: 3 × 4 = 12 lời gọi tới bank đang quá tải). Booking chỉ tự retry lỗi transport (pod payment restart), có `retryThrottling`.
+  >
+  > **Jitter**: khi bank sập, hàng trăm request lỗi *cùng lúc*. Backoff thuần (100ms, 200ms, 400ms…) khiến tất cả retry lại *cùng lúc* → các đợt tải dồn dập đúng lúc bank đang hồi phục (thundering herd), có thể đánh sập nó lần nữa. Full jitter chọn thời gian chờ ngẫu nhiên trong `[0, min(max, base·2^n))` → các retry trải đều theo thời gian. Test `TestBackoffFullJitter` kiểm tra cận trên, cận dưới và độ phân tán. Circuit breaker bổ sung: khi lỗi liên tiếp vượt ngưỡng thì ngừng gọi hẳn một lúc, rồi thăm dò bằng đúng một request.
 
 ---
 

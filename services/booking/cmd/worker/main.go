@@ -12,11 +12,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/huydevct/ticket-booking/pkg/clock"
+	"github.com/huydevct/ticket-booking/pkg/logx"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/postgres"
 	"github.com/huydevct/ticket-booking/services/booking/internal/app"
 	"github.com/huydevct/ticket-booking/services/booking/internal/config"
-	"github.com/huydevct/ticket-booking/services/booking/internal/platform/clock"
-	"github.com/huydevct/ticket-booking/services/booking/internal/platform/logx"
 )
 
 func main() {

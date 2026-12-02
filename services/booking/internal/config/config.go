@@ -19,6 +19,20 @@ type Config struct {
 	Auth        Auth
 	Orders      Orders
 	Valkey      Valkey
+	Payment     Payment
+}
+
+// Payment configures the connection to the payment service.
+type Payment struct {
+	// Addr is the gRPC target, e.g. localhost:9090 or dns:///payment:9090 (Kubernetes headless service).
+	Addr string `env:"PAYMENT_ADDR,required,notEmpty"`
+	// Timeout bounds one call to the payment service; the deadline is propagated to it.
+	// Keep it below HTTP_WRITE_TIMEOUT so the client still gets an answer.
+	Timeout time.Duration `env:"PAYMENT_TIMEOUT" envDefault:"8s"`
+	// MinHoldLeft: confirm refuses to start a payment when the seat hold ends sooner than this.
+	MinHoldLeft time.Duration `env:"PAYMENT_MIN_HOLD_LEFT" envDefault:"30s"`
+	// InternalAuthSecret signs the service token sent to the payment service (shared with it).
+	InternalAuthSecret string `env:"INTERNAL_AUTH_SECRET,required,notEmpty,unset"`
 }
 
 // Orders configures seat holds.
@@ -135,6 +149,18 @@ func (c Config) validate() error {
 	}
 	if c.Orders.HoldTTL <= 0 || c.Orders.SeatLockTTL <= 0 {
 		errs = append(errs, errors.New("ORDER_HOLD_TTL and SEAT_LOCK_TTL must be positive"))
+	}
+	if len(c.Payment.InternalAuthSecret) < MinJWTSecretLength {
+		errs = append(errs, fmt.Errorf("INTERNAL_AUTH_SECRET must be at least %d bytes", MinJWTSecretLength))
+	}
+	if c.Payment.Timeout <= 0 || c.Payment.MinHoldLeft < 0 {
+		errs = append(errs, errors.New("PAYMENT_TIMEOUT must be positive and PAYMENT_MIN_HOLD_LEFT not negative"))
+	}
+	if c.Payment.Timeout >= c.HTTP.WriteTimeout {
+		errs = append(errs, errors.New("PAYMENT_TIMEOUT must be shorter than HTTP_WRITE_TIMEOUT"))
+	}
+	if c.Payment.MinHoldLeft >= c.Orders.HoldTTL {
+		errs = append(errs, errors.New("PAYMENT_MIN_HOLD_LEFT must be shorter than ORDER_HOLD_TTL"))
 	}
 	return errors.Join(errs...)
 }

@@ -14,12 +14,14 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/huydevct/ticket-booking/pkg/clock"
+	"github.com/huydevct/ticket-booking/pkg/logx"
+	"github.com/huydevct/ticket-booking/pkg/svcauth"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/authn"
+	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/paymentgrpc"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/postgres"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/valkey"
 	"github.com/huydevct/ticket-booking/services/booking/internal/config"
-	"github.com/huydevct/ticket-booking/services/booking/internal/platform/clock"
-	"github.com/huydevct/ticket-booking/services/booking/internal/platform/logx"
 	"github.com/huydevct/ticket-booking/services/booking/internal/server"
 )
 
@@ -61,10 +63,24 @@ func run() error {
 		defer vk.Close()
 	}
 
+	// Service token for calls to the payment service (see pkg/svcauth).
+	signer, err := svcauth.NewSigner(svcauth.SignerConfig{
+		Secret: []byte(cfg.Payment.InternalAuthSecret), Service: "booking", Audience: "payment", TTL: 5 * time.Minute,
+	})
+	if err != nil {
+		return err
+	}
+	paymentConn, err := paymentgrpc.Dial(cfg.Payment.Addr, signer)
+	if err != nil {
+		return err
+	}
+	defer paymentConn.Close()
+
 	app, err := server.New(server.Deps{
 		Config:         cfg,
 		Pool:           pool,
 		Valkey:         vk,
+		Payments:       paymentgrpc.New(paymentConn, cfg.Payment.Timeout),
 		Clock:          clock.System{},
 		Logger:         logger,
 		PasswordParams: authn.DefaultArgon2idParams,
@@ -86,7 +102,7 @@ func run() error {
 	serveErr := make(chan error, 1)
 	go func() {
 		logger.Info("booking-api listening", slog.String("addr", cfg.HTTP.Addr), slog.Bool("docs", cfg.DocsEnabled),
-			slog.String("hold_strategy", app.Orders.HolderName()))
+			slog.String("hold_strategy", app.Orders.HolderName()), slog.String("payment", cfg.Payment.Addr))
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 			serveErr <- err
 		}

@@ -14,6 +14,8 @@ How to set up the local development environment, run the code and run the tests.
 Go must be on your `PATH` (e.g. add `export PATH=$PATH:/usr/local/go/bin:$HOME/go/bin` to `~/.zshrc`).
 Docker is needed both for the local infrastructure and for the integration/e2e tests.
 
+**Editor (VS Code):** install the official Go extension (`golang.go`), then run **Go: Install/Update Tools** from the command palette and select all (gopls, dlv, …). Optional: REST Client (`humao.rest-client`) for [`api.http`](../services/booking/api.http).
+
 ## First-time setup
 
 ```bash
@@ -22,16 +24,21 @@ cd ticket-booking
 
 cp .env.example .env                                       # optional — infra ports/credentials
 cp services/booking/.env.example services/booking/.env     # booking service config (required for make run)
-make tools                                                 # install golangci-lint, goose, sqlc (pinned) into ./bin
+cp services/payment/.env.example services/payment/.env     # payment service, worker and mock bank config
+make tools                                                 # install golangci-lint, goose, sqlc, buf (pinned) into ./bin
 make up                                                    # start local infrastructure and wait until healthy
-make migrate-up                                            # create the database schema
+make db-create SERVICE=payment                             # only needed if your Postgres volume predates the payment service
+make migrate-up                                            # booking schema
+make migrate-up SERVICE=payment                            # payment schema
 ```
+
+`INTERNAL_AUTH_SECRET` must be identical in both `.env` files (the templates already match).
 
 After `make up`:
 
 | Component | Address from the host |
 |---|---|
-| PostgreSQL | `localhost:5432` (user/password/db: `booking`) |
+| PostgreSQL | `localhost:5432` (user/password: `booking`; databases `booking`, `payment`) |
 | Valkey | `localhost:16379` |
 | Redpanda (Kafka API) | `localhost:19092` |
 | Redpanda Console | http://localhost:8080 |
@@ -40,9 +47,16 @@ To change ports or settings, see [configuration.md](configuration.md).
 
 ## Running the API
 
+Confirming an order calls the payment service, which calls the (mock) bank. Run each in its own terminal:
+
 ```bash
-make run          # booking API on http://localhost:8000 (loads services/booking/.env)
+make run-mockbank             # mock bank on :9200 (~20% random failures)
+make run SERVICE=payment      # payment gRPC on :9090, metrics on :9091
+make run-worker SERVICE=payment   # optional: reconciliation every 30 s (admin :9092)
+make run                      # booking API on http://localhost:8000 (loads services/booking/.env)
 ```
+
+Booking starts even when payment is not running (the gRPC connection is lazy); only confirm then answers `503`.
 
 | URL | What |
 |---|---|
@@ -69,6 +83,14 @@ make run-worker   # expires pending orders past their hold time every 5 s
    ```
 3. Log in (again) to get a token that carries the admin role, then create a venue, an event, seats, and publish.
 4. Register a second (regular) user, log in, and place an order with `POST /v1/orders` (send an `Idempotency-Key` header), then confirm or cancel it.
+5. Break the bank and watch what happens ([payments.md › Mock bank](payments.md#mock-bank)):
+   ```bash
+   curl -s -X PUT localhost:9200/admin/faults -d '{"hang_rate": 1}'        # confirm → 503 after ~8 s; the worker settles it later
+   curl -s -X PUT localhost:9200/admin/faults -d '{"fail_before_rate": 1}' # bank down → breaker opens → fast 503
+   curl -s -X PUT localhost:9200/admin/faults -d '{"latency_max": "300ms"}'  # healthy again
+   curl -s localhost:9091/metrics | grep -E '^(bank_|grpc_server_handled)'
+   make psql SERVICE=payment     # SELECT * FROM ledger_account_balances;
+   ```
 
 Swagger UI: click **Authorize** and paste the `access_token` from the login response.
 
@@ -76,7 +98,8 @@ Swagger UI: click **Authorize** and paste the `access_token` from the login resp
 
 ```bash
 make build        # compile every module (checks only, no output)
-make build-bin    # dist/booking-api (static, stripped)
+make build-bin    # dist/booking-api, dist/booking-worker (static, stripped)
+make build-bin SERVICE=payment   # dist/payment-api, dist/payment-worker, dist/payment-mockbank
 ```
 
 **Debugging in VS Code:** open `services/booking/cmd/api/main.go`, set a breakpoint, press **F5** → *Go: Launch Package*.

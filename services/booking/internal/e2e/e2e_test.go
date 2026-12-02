@@ -22,11 +22,12 @@ import (
 	"github.com/getkin/kin-openapi/routers"
 	"github.com/getkin/kin-openapi/routers/gorillamux"
 
+	"github.com/huydevct/ticket-booking/pkg/clock"
 	"github.com/huydevct/ticket-booking/services/booking/api"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/authn"
+	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/paymentgrpc"
 	"github.com/huydevct/ticket-booking/services/booking/internal/app"
 	"github.com/huydevct/ticket-booking/services/booking/internal/config"
-	"github.com/huydevct/ticket-booking/services/booking/internal/platform/clock"
 	"github.com/huydevct/ticket-booking/services/booking/internal/server"
 	"github.com/huydevct/ticket-booking/services/booking/internal/testutil/pgtest"
 	"github.com/huydevct/ticket-booking/services/booking/internal/testutil/vktest"
@@ -63,12 +64,16 @@ func TestMain(m *testing.M) {
 var t0 = time.Date(2030, 1, 1, 9, 0, 0, 0, time.UTC)
 
 type env struct {
-	t      *testing.T
-	url    string
-	clock  *clock.Manual
-	srv    *server.Server
-	router routers.Router
+	t        *testing.T
+	url      string
+	clock    *clock.Manual
+	srv      *server.Server
+	router   routers.Router
+	payments *fakePayments
 }
+
+// paymentTimeout is short so tests of a slow payment service run fast.
+const paymentTimeout = 500 * time.Millisecond
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
@@ -94,10 +99,13 @@ func newEnvWithStrategy(t *testing.T, strategy string) *env {
 			AccessTokenTTL:  15 * time.Minute,
 			RefreshTokenTTL: 24 * time.Hour,
 		},
-		Orders: config.Orders{HoldStrategy: strategy, HoldTTL: 10 * time.Minute, SeatLockTTL: 5 * time.Second},
+		Orders:  config.Orders{HoldStrategy: strategy, HoldTTL: 10 * time.Minute, SeatLockTTL: 5 * time.Second},
+		Payment: config.Payment{Timeout: paymentTimeout, MinHoldLeft: 30 * time.Second},
 	}
+	fake, paymentConn := startFakePayments(t)
 	srv, err := server.New(server.Deps{
 		Config: cfg, Pool: testDB.Pool, Valkey: testValkey.Client, Clock: clk,
+		Payments:       paymentgrpc.New(paymentConn, cfg.Payment.Timeout),
 		Logger:         slog.New(slog.DiscardHandler),
 		PasswordParams: authn.Argon2idParams{Memory: 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32},
 	})
@@ -119,7 +127,7 @@ func newEnvWithStrategy(t *testing.T, strategy string) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &env{t: t, url: ts.URL, clock: clk, srv: srv, router: router}
+	return &env{t: t, url: ts.URL, clock: clk, srv: srv, router: router, payments: fake}
 }
 
 type response struct {
