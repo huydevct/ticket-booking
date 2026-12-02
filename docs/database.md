@@ -24,6 +24,7 @@ erDiagram
     orders ||--|{ order_items : "contains"
     seats ||--o{ order_items : "appears in"
     orders |o--o{ seats : "holds / owns (seats.order_id)"
+    orders ||--o| order_sagas : "checkout saga"
 
     users {
         uuid id PK
@@ -80,7 +81,8 @@ erDiagram
         uuid id PK
         uuid user_id FK
         uuid event_id FK
-        text status "pending | confirmed | cancelled | expired"
+        text status "pending | confirming | confirmed | failed | cancelled | expired"
+        text failure_reason "set iff failed"
         bigint total_amount
         text currency
         timestamptz expires_at
@@ -94,7 +96,17 @@ erDiagram
         uuid seat_id PK
         bigint price_amount
     }
+    order_sagas {
+        uuid order_id PK
+        text state "awaiting_payment | completed | aborted | compensating | compensated"
+        integer attempts
+        timestamptz deadline_at
+        text payment_id
+        text failure_reason
+    }
 ```
+
+`outbox_messages` and `inbox_messages` stand alone (no foreign keys): see [Outbox and inbox](#outbox_messages-inbox_messages).
 
 ## Conventions
 
@@ -251,10 +263,11 @@ Created by `POST /v1/orders`. Design: [ADR-0005](adr/0005-seat-hold-strategy.md)
 | `id` | `uuid` | no | — | PK, UUIDv7 |
 | `user_id` | `uuid` | no | — | FK → `users.id` |
 | `event_id` | `uuid` | no | — | FK → `events.id` |
-| `status` | `text` | no | — | `pending` → `confirmed` / `cancelled` / `expired` |
+| `status` | `text` | no | — | `pending` → `confirming` → `confirmed` / `failed`; `pending` → `cancelled` / `expired` |
+| `failure_reason` | `text` | yes | — | Set exactly when `failed`: `payment_declined:<reason>`, `payment_timeout`, `seats_lost` |
 | `total_amount` | `bigint` | no | `0` | Sum of item prices (minor units) |
 | `currency` | `text` | no | — | Copied from the event |
-| `expires_at` | `timestamptz` | no | — | End of the seat hold (`created_at + ORDER_HOLD_TTL`) |
+| `expires_at` | `timestamptz` | no | — | End of the seat hold (`created_at + ORDER_HOLD_TTL`; extended when the saga starts) |
 | `idempotency_key` | `text` | no | — | Client's `Idempotency-Key` |
 | `request_hash` | `bytea` | no | — | SHA-256 of event ID + sorted seat IDs; detects key reuse with another request |
 | `created_at`, `updated_at` | `timestamptz` | no | — | |
@@ -264,7 +277,8 @@ Created by `POST /v1/orders`. Design: [ADR-0005](adr/0005-seat-hold-strategy.md)
 | `orders_pkey` | `PRIMARY KEY (id)` | |
 | `orders_user_id_fkey`, `orders_event_id_fkey` | foreign keys | |
 | `orders_user_idempotency_key` | `UNIQUE (user_id, idempotency_key)` | At most one order per key and user — even for concurrent duplicates |
-| `orders_status_check` | `CHECK (status IN ('pending','confirmed','cancelled','expired'))` | |
+| `orders_status_check` | `CHECK (status IN ('pending','confirming','confirmed','cancelled','expired','failed'))` | |
+| `orders_failure_reason_check` | `CHECK ((status = 'failed') = (failure_reason IS NOT NULL))` | A reason exactly for failed orders |
 | `orders_total_check` | `CHECK (total_amount >= 0)` | |
 | `orders_pending_expires_at_idx` | `INDEX (expires_at) WHERE status = 'pending'` (partial) | The expiry worker scans only pending orders, oldest first; finished orders are not indexed |
 | `orders_user_id_idx` | `INDEX (user_id)` | FK lookups / future "my orders" |
@@ -283,6 +297,49 @@ Created by `POST /v1/orders`. Design: [ADR-0005](adr/0005-seat-hold-strategy.md)
 | `order_items_order_id_fkey`, `order_items_seat_id_fkey` | foreign keys | |
 | `order_items_price_check` | `CHECK (price_amount >= 0)` | |
 | `order_items_seat_id_idx` | `INDEX (seat_id)` | History of a seat / verification queries |
+
+### `order_sagas`
+
+The checkout saga of an order ([ADR-0011](adr/0011-checkout-saga-orchestration.md), [payments.md › Checkout saga](payments.md#checkout-saga)).
+Created by confirm in the same transaction as `orders.status = 'confirming'`.
+
+| Column | Type | Null | Default | Description |
+|---|---|---|---|---|
+| `order_id` | `uuid` | no | — | PK, FK → `orders.id` (one saga per order) |
+| `state` | `text` | no | — | `awaiting_payment` → `completed` / `aborted`, or → `compensating` → `compensated` |
+| `attempts` | `integer` | no | `1` | How many times the command of the current step was sent (reset to 1 when compensation starts) |
+| `deadline_at` | `timestamptz` | no | — | When the current step times out |
+| `payment_id` | `text` | yes | — | From the payment events |
+| `failure_reason` | `text` | yes | — | Why the order failed |
+| `created_at`, `updated_at` | `timestamptz` | no | — | |
+
+| Constraint / index | Definition | Purpose |
+|---|---|---|
+| `order_sagas_state_check` | `CHECK (state IN (…))` | |
+| `order_sagas_attempts_check` | `CHECK (attempts >= 1)` | |
+| `order_sagas_active_deadline_idx` | `INDEX (deadline_at) WHERE state IN ('awaiting_payment','compensating')` (partial) | The timeout job scans only running sagas; finished ones are not indexed |
+
+<a id="outbox_messages-inbox_messages"></a>
+### `outbox_messages`, `inbox_messages`
+
+Schema shared by both services (`pkg/outbox.SchemaSQL`, copied into each service's migration). [ADR-0010](adr/0010-transactional-outbox.md), [ADR-0012](adr/0012-kafka-consumer-delivery.md).
+
+| `outbox_messages` column | Type | Description |
+|---|---|---|
+| `id` | `bigint` identity | PK; **publish order** |
+| `message_id` | `uuid` | Unique; becomes `ce_id`, the consumers' dedupe key |
+| `topic`, `key`, `type` | `text` | Kafka topic, partition key (`order_id`), `ce_type` (proto full name) |
+| `payload` | `bytea` | Protobuf JSON |
+| `headers` | `jsonb` | `traceparent`, `x-request-id` captured from the writer's context |
+| `created_at` | `timestamptz` | Becomes `ce_time` |
+| `published_at` | `timestamptz` | Null until the relay published it; published rows are deleted after 72 h |
+
+Indexes: `outbox_messages_unpublished_idx (id) WHERE published_at IS NULL` (what the relay reads),
+`outbox_messages_published_at_idx (published_at) WHERE published_at IS NOT NULL` (cleanup).
+
+`inbox_messages (consumer, message_id, processed_at)`, PK `(consumer, message_id)`: a consumer claims a message with
+`INSERT … ON CONFLICT DO NOTHING` inside the transaction that handles it; no row inserted ⇒ already handled ⇒ skip.
+Index `inbox_messages_processed_at_idx` for a future cleanup job. Only booking uses the inbox (payment deduplicates by `order_id`).
 
 ### `goose_db_version`
 
@@ -331,7 +388,7 @@ Every query the service runs. Names match the sqlc functions in `sqlcgen`.
 | `CreateOrder` | `INSERT INTO orders …` | unique index | place order |
 | `GetOrder` / `GetOrderForUpdate` | `SELECT * FROM orders WHERE id = $1 [FOR UPDATE]` | row (ForUpdate) | get / confirm, cancel |
 | `GetOrderByIdempotencyKey` | `… WHERE user_id = $1 AND idempotency_key = $2` | — | place order (replay) |
-| `UpdateOrder` | `UPDATE orders SET status, total_amount, updated_at WHERE id = $1` | row | place, confirm, cancel, expire |
+| `UpdateOrder` | `UPDATE orders SET status, total_amount, failure_reason, expires_at, updated_at WHERE id = $1` | row | place, confirm, saga steps, cancel, expire |
 | `ListDueOrdersForUpdate` | `… WHERE status='pending' AND expires_at <= $now ORDER BY expires_at LIMIT n FOR UPDATE SKIP LOCKED` | rows, skip locked | worker |
 | `CreateOrderItems` | `COPY order_items FROM STDIN` | — | place order |
 | `ListOrderItems` | `SELECT * FROM order_items WHERE order_id = $1 ORDER BY seat_id` | — | every order read |
@@ -339,8 +396,14 @@ Every query the service runs. Names match the sqlc functions in `sqlcgen`.
 | `LockSeatsForUpdate` | `SELECT * FROM seats WHERE event_id AND id = ANY($ids) ORDER BY id FOR UPDATE` | rows | place order (pessimistic) |
 | `GetSeatsByIDs` | `SELECT * FROM seats WHERE event_id AND id = ANY($ids) ORDER BY id` | — | place order (redis) |
 | `MarkSeatsHeld` | `UPDATE seats SET status='held', …, fence_token = GREATEST(…) WHERE id = ANY($ids) AND ($fence = 0 OR fence_token < $fence) RETURNING id` | rows | place order (pessimistic, redis) |
-| `SellOrderSeats` | `UPDATE seats SET status='sold', held_until=NULL WHERE order_id=$1 AND status='held'` | rows | confirm |
-| `ReleaseOrderSeats` | `UPDATE seats SET status='available', order_id=NULL, held_until=NULL WHERE order_id=$1 AND status='held'` | rows | cancel, worker |
+| `ExtendOrderHold` | `UPDATE seats SET held_until=$until WHERE order_id=$1 AND status='held'` (row count must equal the items) | rows | confirm (saga start) |
+| `SellOrderSeats` | `UPDATE seats SET status='sold', held_until=NULL WHERE order_id=$1 AND status='held'` | rows | saga: payment succeeded |
+| `ReleaseOrderSeats` | `UPDATE seats SET status='available', order_id=NULL, held_until=NULL WHERE order_id=$1 AND status='held'` | rows | cancel, worker, saga: failed |
+| `CreateSaga`, `GetSaga`, `GetSagaForUpdate`, `UpdateSaga` | `order_sagas` by `order_id` (`FOR UPDATE` after the order row) | row | confirm, saga steps |
+| `ListDueSagas` | `SELECT order_id … WHERE state IN ('awaiting_payment','compensating') AND deadline_at <= $now ORDER BY deadline_at LIMIT n` | — (each one is then locked and re-checked) | saga timeouts |
+| outbox `Enqueue` (`pkg/outbox`) | `INSERT INTO outbox_messages …` in the caller's transaction | — | confirm, saga steps |
+| relay batch (`pkg/outbox`) | `pg_try_advisory_xact_lock` · `SELECT … WHERE published_at IS NULL ORDER BY id LIMIT n` · `UPDATE … SET published_at` | advisory | worker |
+| inbox `Claim` (`pkg/outbox`) | `INSERT INTO inbox_messages … ON CONFLICT DO NOTHING` | unique index | saga consumer |
 
 ## Transactions and locking
 
@@ -354,6 +417,8 @@ Operations that read a row, decide, then write run inside `app.UnitOfWork` (one 
 | Publish | `events` row, then `count(*)` on seats | Publishing an event whose seats are being changed |
 | Place order | unique index entry `(user_id, idempotency_key)`, then the seat rows (sorted IDs) | Two orders winning one seat; duplicate orders for one idempotency key; deadlocks between overlapping orders |
 | Confirm / cancel order | `orders` row | Confirm racing cancel or the expiry worker |
+| Saga step (payment event, timeout) | `orders` row, **then** `order_sagas` row — the same order everywhere | An event and the timeout job acting on one saga at once; deadlocks |
+| Outbox relay batch | `pg_try_advisory_xact_lock(<per-service constant>)` | Two relays publishing out of order (the loser skips the round) |
 | Expire orders (worker) | `orders` rows with `SKIP LOCKED` | Two workers expiring the same order |
 
 Everything else runs as single statements on the pool (autocommit).
@@ -367,6 +432,7 @@ Everything else runs as single statements on the pool (autocommit).
 | 1 | `00001_create_users.sql` | `users`, `refresh_tokens` |
 | 2 | `00002_create_catalog.sql` | `venues`, `events`, `seats` |
 | 3 | `00003_create_orders.sql` | `orders`, `order_items`; adds `seats.order_id`, `held_until`, `fence_token` and the seat consistency checks |
+| 4 | `00004_create_saga_outbox.sql` | order statuses `confirming`/`failed` + `failure_reason`; `order_sagas`; `outbox_messages`, `inbox_messages` |
 
 Payment migrations: see [Payment database › Migrations](#migrations-payment).
 
@@ -398,7 +464,17 @@ WHERE s.event_id = '<event-id>' ORDER BY 1, 2, 3;
 
 -- No seat may belong to two active orders (must return no rows)
 SELECT oi.seat_id, count(*) FROM order_items oi JOIN orders o ON o.id = oi.order_id
-WHERE o.status IN ('pending', 'confirmed') GROUP BY oi.seat_id HAVING count(*) > 1;
+WHERE o.status IN ('pending', 'confirming', 'confirmed') GROUP BY oi.seat_id HAVING count(*) > 1;
+
+-- Running sagas, most overdue first
+SELECT order_id, state, attempts, deadline_at, now() - deadline_at AS overdue
+FROM order_sagas WHERE state IN ('awaiting_payment', 'compensating') ORDER BY deadline_at;
+
+-- Outbox lag: messages not published yet (should stay near 0)
+SELECT count(*), min(created_at) AS oldest FROM outbox_messages WHERE published_at IS NULL;
+
+-- Why orders failed
+SELECT failure_reason, count(*) FROM orders WHERE status = 'failed' GROUP BY 1 ORDER BY 2 DESC;
 
 -- Check that a list query uses the keyset index
 EXPLAIN ANALYZE
@@ -415,6 +491,7 @@ Owned by the payment service ([payments.md](payments.md)). Created by `compose/p
 ```mermaid
 erDiagram
     payments ||--o{ ledger_transactions : "booked by"
+    %% outbox_messages (payment events) has no foreign keys
     ledger_transactions ||--|{ ledger_entries : "has ≥ 2"
     ledger_accounts ||--o{ ledger_entries : "posted to"
 
@@ -517,6 +594,7 @@ Error mapping: unique `ledger_transactions_payment_id_kind_key` → `app.ErrAlre
 |---|---|---|
 | 1 | `00001_create_payments.sql` | `payments` |
 | 2 | `00002_create_ledger.sql` | `ledger_accounts`, `ledger_transactions`, `ledger_entries`, balance/append-only triggers, view `ledger_account_balances` |
+| 3 | `00003_create_outbox.sql` | `outbox_messages` (payment events; same schema as booking's — no inbox: commands are deduplicated by `order_id`) |
 
 ### Useful queries (payment)
 
@@ -546,6 +624,7 @@ WHERE t.payment_id = '<payment-id>' ORDER BY e.id;
 - Expired/revoked `refresh_tokens` rows are never purged — a cleanup job is planned once the service has workers.
 - Finished orders and their idempotency keys are kept forever — an archival/retention job is planned.
 - There is no per-user ticket limit yet; implementing one by "count then insert" would be exposed to write skew (see ROADMAP Phase 2).
-- Booking and payment are separate databases: "order confirmed" and "payment succeeded" are not one transaction. A refund compensates
-  when confirmation fails after payment; a saga with an outbox (Phase 4) will make that hand-over reliable.
+- Booking and payment are separate databases: "order confirmed" and "payment succeeded" are not one transaction. The checkout saga
+  makes them converge (outbox + idempotent consumers + timeouts + refunds); in between, an order may be `confirming` for a while.
+- `inbox_messages` is never purged yet (a cleanup by `processed_at` is planned); finished `order_sagas` rows are kept as history.
 - Ledger balances are `SUM` over all entries; at large volume they will need periodic balance snapshots.

@@ -83,6 +83,8 @@ type SeatRepository interface {
 	SellOrderSeats(ctx context.Context, orderID uuid.UUID) (int, error)
 	// ReleaseOrderSeats makes the seats still held by the order available again and returns how many changed.
 	ReleaseOrderSeats(ctx context.Context, orderID uuid.UUID) (int, error)
+	// ExtendOrderHold moves held_until of the seats still held by the order and returns how many it changed.
+	ExtendOrderHold(ctx context.Context, orderID uuid.UUID, until time.Time) (int, error)
 }
 
 // HoldRequest asks to hold seats of one event for one order.
@@ -123,7 +125,7 @@ type SeatLocker interface {
 // ErrSeatsLocked is returned by SeatLocker.Lock when a seat is locked by someone else.
 var ErrSeatsLocked = errors.New("seats are locked")
 
-// PaymentStatus is the outcome of a charge as reported by the payment service.
+// PaymentStatus is the state of an order's payment as reported by the payment service.
 type PaymentStatus string
 
 // Payment statuses.
@@ -134,33 +136,48 @@ const (
 	PaymentRefunded  PaymentStatus = "refunded"
 )
 
-// ChargeRequest asks the payment service to charge a customer for an order.
-type ChargeRequest struct {
-	OrderID    uuid.UUID
-	CustomerID uuid.UUID
-	Amount     int64 // minor units
-	Currency   string
-}
-
-// PaymentResult is the outcome of a charge.
+// PaymentResult is the payment of an order.
 type PaymentResult struct {
 	PaymentID     string
 	Status        PaymentStatus
 	FailureReason string // set when failed, e.g. "insufficient_funds"
 }
 
-// PaymentGateway is the payment service as seen by booking. Both calls are idempotent per order.
-type PaymentGateway interface {
-	// Charge charges the customer once per order. A declined charge is a result (status failed),
-	// not an error. ErrPaymentUnavailable means the outcome is not known yet.
-	Charge(ctx context.Context, req ChargeRequest) (PaymentResult, error)
-	// Refund returns the money of a succeeded charge.
-	Refund(ctx context.Context, orderID uuid.UUID) (PaymentResult, error)
+// PaymentStatusReader asks the payment service (gRPC) about the payment of an order. The saga uses
+// it when a step times out, to tell "the answer is late" from "nothing happened".
+type PaymentStatusReader interface {
+	// GetPayment returns a domain not-found error when the order has no payment, and
+	// ErrPaymentUnavailable when the payment service cannot answer.
+	GetPayment(ctx context.Context, orderID uuid.UUID) (PaymentResult, error)
 }
 
-// ErrPaymentUnavailable means the payment service (or the bank behind it) could not complete the
-// call in time; the charge may or may not have happened, and repeating it is safe.
+// ErrPaymentUnavailable means the payment service could not answer in time.
 var ErrPaymentUnavailable = errors.New("payment unavailable")
+
+// PaymentCommands sends commands to the payment service. Implementations write them to the
+// transactional outbox, so they must be bound to the transaction of the state change.
+// Both commands are idempotent per order on the payment side.
+type PaymentCommands interface {
+	RequestCharge(ctx context.Context, o domain.Order) error
+	RequestRefund(ctx context.Context, o domain.Order, reason string) error
+}
+
+// SagaRepository persists checkout sagas.
+type SagaRepository interface {
+	Create(ctx context.Context, s domain.Saga) error
+	Get(ctx context.Context, orderID uuid.UUID) (domain.Saga, error)
+	// GetForUpdate locks the saga row; lock the order row first (same order everywhere: no deadlocks).
+	GetForUpdate(ctx context.Context, orderID uuid.UUID) (domain.Saga, error)
+	Update(ctx context.Context, s domain.Saga) error
+	// ListDue returns up to limit running sagas whose step deadline is <= now, without locking them.
+	ListDue(ctx context.Context, now time.Time, limit int) ([]uuid.UUID, error)
+}
+
+// Inbox remembers which messages a consumer has handled (bound to the handling transaction).
+type Inbox interface {
+	// Claim returns false when the message was already handled.
+	Claim(ctx context.Context, consumer, messageID string) (bool, error)
+}
 
 // Repositories groups every repository, bound either to the connection pool or to one transaction.
 type Repositories struct {
@@ -170,6 +187,10 @@ type Repositories struct {
 	Events        EventRepository
 	Seats         SeatRepository
 	Orders        OrderRepository
+	Sagas         SagaRepository
+	// PaymentCommands and Inbox are only usable inside UnitOfWork.Do: they must share the transaction.
+	PaymentCommands PaymentCommands
+	Inbox           Inbox
 }
 
 // UnitOfWork runs fn inside a single database transaction.

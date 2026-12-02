@@ -59,10 +59,19 @@ type LedgerRepository interface {
 // ErrAlreadyPosted is returned by LedgerRepository.Post for a duplicate (payment, kind).
 var ErrAlreadyPosted = errors.New("ledger transaction already posted")
 
+// PaymentEvents announces payment outcomes to the checkout saga (PaymentSucceeded, PaymentFailed,
+// PaymentRefunded). It writes to the transactional outbox, so the event is stored if and only if
+// the status change it describes is committed. Only usable inside UnitOfWork.Do.
+type PaymentEvents interface {
+	// Publish announces the current status of p, which must be final (succeeded, failed, refunded).
+	Publish(ctx context.Context, p domain.Payment) error
+}
+
 // Repositories groups the repositories, bound to the pool or to one transaction.
 type Repositories struct {
 	Payments PaymentRepository
 	Ledger   LedgerRepository
+	Events   PaymentEvents // transaction only
 }
 
 // UnitOfWork runs fn in one database transaction (commit on nil, rollback otherwise).

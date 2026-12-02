@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+package payment.v1;
+
+import "payment/v1/payment.proto";
+
+option go_package = "github.com/huydevct/ticket-booking/gen/go/payment/v1;paymentv1";
+
+// Asynchronous contract between booking (saga orchestrator) and payment, carried over Kafka.
+//
+// Every message is keyed by order_id, so all messages of one order land in the same partition and
+// are consumed in the order they were produced. Payloads are encoded with protojson (field names as
+// written here); the message type travels in the CloudEvents header ce_type = full proto name,
+// e.g. "payment.v1.ChargeRequested". buf breaking protects this contract like the gRPC API.
+
+// ---------------------------------------------------------------------------------------------
+// Commands — topic "payment.commands", produced by booking, consumed by payment.
+// Both are idempotent per order_id: sending the same command again never charges or refunds twice,
+// and always makes payment (re)publish the current outcome.
+// ---------------------------------------------------------------------------------------------
+
+// ChargeRequested asks payment to charge the customer for an order.
+message ChargeRequested {
+  string order_id = 1;
+  string customer_id = 2;
+  Money amount = 3;
+}
+
+// RefundRequested asks payment to give the money of an order back (saga compensation).
+// If the order was never charged, payment records that it must never be charged (a "void"),
+// so a ChargeRequested that arrives later is answered with PaymentFailed instead of charging.
+message RefundRequested {
+  string order_id = 1;
+  string customer_id = 2;
+  Money amount = 3;
+  string reason = 4;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Events — topic "payment.events", produced by payment (transactional outbox), consumed by booking.
+// Each is published in the same database transaction that changed the payment.
+// ---------------------------------------------------------------------------------------------
+
+// PaymentSucceeded: the customer was charged.
+message PaymentSucceeded {
+  string order_id = 1;
+  string payment_id = 2;
+  Money amount = 3;
+}
+
+// PaymentFailed: the customer was not charged and will not be for this order
+// (declined, abandoned, or voided by a refund request that arrived first).
+message PaymentFailed {
+  string order_id = 1;
+  string payment_id = 2;
+  Money amount = 3;
+  string reason = 4;
+}
+
+// PaymentRefunded: the charge of the order was refunded.
+message PaymentRefunded {
+  string order_id = 1;
+  string payment_id = 2;
+  Money amount = 3;
+}

@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/huydevct/ticket-booking/pkg/outbox"
+	"github.com/huydevct/ticket-booking/services/payment/internal/adapter/messaging"
 	"github.com/huydevct/ticket-booking/services/payment/internal/adapter/postgres/sqlcgen"
 	"github.com/huydevct/ticket-booking/services/payment/internal/app"
 	"github.com/huydevct/ticket-booking/services/payment/internal/domain"
@@ -35,19 +38,28 @@ func Connect(ctx context.Context, url string, maxConns int32) (*pgxpool.Pool, er
 
 // Store gives access to repositories bound to the pool or to a transaction.
 type Store struct {
-	pool *pgxpool.Pool
+	pool   *pgxpool.Pool
+	outbox outbox.Writer
 }
 
-// NewStore returns a Store backed by pool.
-func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
+// NewStore returns a Store backed by pool; now timestamps outbox messages.
+func NewStore(pool *pgxpool.Pool, now func() time.Time) *Store {
+	return &Store{pool: pool, outbox: outbox.Writer{Source: "payment", Now: now}}
+}
 
-// Repos returns repositories that run each query on the pool.
-func (s *Store) Repos() app.Repositories { return newRepos(sqlcgen.New(s.pool)) }
+// Repos returns repositories that run each query on the pool. Events are only available in Do.
+func (s *Store) Repos() app.Repositories {
+	r := newRepos(sqlcgen.New(s.pool))
+	r.Events = noTx{}
+	return r
+}
 
 // Do implements app.UnitOfWork.
 func (s *Store) Do(ctx context.Context, fn func(ctx context.Context, repos app.Repositories) error) error {
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		return fn(ctx, newRepos(sqlcgen.New(tx)))
+		r := newRepos(sqlcgen.New(tx))
+		r.Events = messaging.NewEventWriter(s.outbox, tx)
+		return fn(ctx, r)
 	})
 	// Deferred constraint triggers (ledger balance) fire at COMMIT, outside fn.
 	return mapErr(err, "transaction")
@@ -55,6 +67,13 @@ func (s *Store) Do(ctx context.Context, fn func(ctx context.Context, repos app.R
 
 func newRepos(q *sqlcgen.Queries) app.Repositories {
 	return app.Repositories{Payments: paymentRepo{q}, Ledger: ledgerRepo{q}}
+}
+
+// noTx stands in for the transaction-only ports outside a transaction.
+type noTx struct{}
+
+func (noTx) Publish(context.Context, domain.Payment) error {
+	return errors.New("payment events can only be published inside a transaction (UnitOfWork.Do)")
 }
 
 // PostgreSQL error codes, see https://www.postgresql.org/docs/current/errcodes-appendix.html

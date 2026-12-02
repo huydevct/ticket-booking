@@ -55,10 +55,12 @@ func (e *env) user(email string) string {
 }
 
 type orderBody struct {
-	ID          string `json:"id"`
-	Status      string `json:"status"`
-	TotalAmount int64  `json:"total_amount"`
-	Items       []struct {
+	ID            string    `json:"id"`
+	Status        string    `json:"status"`
+	FailureReason string    `json:"failure_reason"`
+	ExpiresAt     time.Time `json:"expires_at"`
+	TotalAmount   int64     `json:"total_amount"`
+	Items         []struct {
 		SeatID string `json:"seat_id"`
 	} `json:"items"`
 }
@@ -138,9 +140,10 @@ func TestOrderFlow(t *testing.T) {
 		expectStatus(t, e.do(http.MethodPost, "/v1/orders", placeBody(eventID, "0193e1c4-0000-7000-8000-000000000000"), bearer(bob), header("Idempotency-Key", "b4")), http.StatusConflict)
 	})
 
-	// Confirm = simulated payment.
+	// Confirm starts the payment saga; the payment's success sells the seats.
 	r = e.do(http.MethodPost, "/v1/orders/"+order.ID+"/confirm", nil, bearer(alice))
-	expectStatus(t, r, http.StatusOK)
+	expectStatus(t, r, http.StatusAccepted)
+	e.pay(order.ID, app.OutcomeSucceeded, "")
 	if st := e.seatStatus(eventID); st[seats[0]] != "sold" || st[seats[1]] != "sold" {
 		t.Errorf("seat map after confirm = %v", st)
 	}

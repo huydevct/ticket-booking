@@ -1,11 +1,12 @@
-// Package paymentgrpc is the gRPC client of the payment service. It implements app.PaymentGateway.
+// Package paymentgrpc is the gRPC client of the payment service. It implements
+// app.PaymentStatusReader: the saga asks for a payment's status when a step times out.
+// Charges and refunds themselves go through Kafka (commands), not through this client.
 package paymentgrpc
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
@@ -17,6 +18,7 @@ import (
 	paymentv1 "github.com/huydevct/ticket-booking/gen/go/payment/v1"
 	"github.com/huydevct/ticket-booking/pkg/grpcx"
 	"github.com/huydevct/ticket-booking/services/booking/internal/app"
+	"github.com/huydevct/ticket-booking/services/booking/internal/domain"
 )
 
 // serviceConfig enables gRPC's built-in retries for the payment service.
@@ -24,7 +26,7 @@ import (
 // Only UNAVAILABLE is retried — and the payment service answers its own "bank unavailable" with
 // the trailer grpc-retry-pushback-ms: -1, which tells this client NOT to retry. What remains are
 // transport-level failures (payment pod restarting, connection reset before the call was
-// processed), where a quick retry helps. Retries are safe anyway: Charge is idempotent per order.
+// processed), where a quick retry helps. GetPayment is a read, so retrying it is always safe.
 //
 // retryThrottling stops retrying altogether when too many calls fail (token bucket), so a broken
 // payment service does not get 3x the traffic.
@@ -59,40 +61,24 @@ func Dial(addr string, creds credentials.PerRPCCredentials) (*grpc.ClientConn, e
 	return conn, nil
 }
 
-// Client implements app.PaymentGateway.
+// Client implements app.PaymentStatusReader.
 type Client struct {
-	c       paymentv1.PaymentServiceClient
-	timeout time.Duration
+	c paymentv1.PaymentServiceClient
 }
 
-// New returns a Client. timeout bounds every call (the deadline is propagated to the payment
-// service, which uses what is left of it for the bank).
-func New(conn grpc.ClientConnInterface, timeout time.Duration) *Client {
-	return &Client{c: paymentv1.NewPaymentServiceClient(conn), timeout: timeout}
+// New returns a Client. Callers set the deadline (it is propagated to the payment service).
+func New(conn grpc.ClientConnInterface) *Client {
+	return &Client{c: paymentv1.NewPaymentServiceClient(conn)}
 }
 
-// Charge implements app.PaymentGateway.
-func (c *Client) Charge(ctx context.Context, req app.ChargeRequest) (app.PaymentResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
-	resp, err := c.c.Charge(ctx, &paymentv1.ChargeRequest{
-		OrderId:    req.OrderID.String(),
-		CustomerId: req.CustomerID.String(),
-		Amount:     &paymentv1.Money{Amount: req.Amount, Currency: req.Currency},
-	})
-	if err != nil {
-		return app.PaymentResult{}, mapErr("charge", err)
+// GetPayment implements app.PaymentStatusReader.
+func (c *Client) GetPayment(ctx context.Context, orderID uuid.UUID) (app.PaymentResult, error) {
+	resp, err := c.c.GetPayment(ctx, &paymentv1.GetPaymentRequest{OrderId: orderID.String()})
+	if status.Code(err) == codes.NotFound {
+		return app.PaymentResult{}, domain.NotFound("payment")
 	}
-	return toResult(resp.GetPayment())
-}
-
-// Refund implements app.PaymentGateway.
-func (c *Client) Refund(ctx context.Context, orderID uuid.UUID) (app.PaymentResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
-	resp, err := c.c.Refund(ctx, &paymentv1.RefundRequest{OrderId: orderID.String()})
 	if err != nil {
-		return app.PaymentResult{}, mapErr("refund", err)
+		return app.PaymentResult{}, mapErr("get payment", err)
 	}
 	return toResult(resp.GetPayment())
 }

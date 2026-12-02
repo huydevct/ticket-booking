@@ -434,58 +434,61 @@ Strategy comparison with load test numbers: [ADR-0005](adr/0005-seat-hold-strate
 
 ### `POST /v1/orders/{id}/confirm`
 
-Confirming = paying. The charge happens **outside** any database transaction; only the final state change is transactional.
+Confirming = starting the checkout saga. The request only writes to booking's database and returns **202**; payment happens
+asynchronously through Kafka. Saga rules: [payments.md › Checkout saga](payments.md#checkout-saga).
 
 ```mermaid
 sequenceDiagram
     actor U as Buyer
     participant B as booking-api
     participant BDB as booking DB
-    participant P as payment-api
+    participant BW as booking-worker
+    participant K as Kafka
+    participant PW as payment-worker
     participant PDB as payment DB
-    participant K as bank
+    participant Bank as bank
     U->>B: POST /v1/orders/{id}/confirm
-    B->>BDB: GetOrder (owner/admin)
-    alt already confirmed
-        B-->>U: 200 (idempotent)
+    B->>BDB: BEGIN lock order (owner/admin)
+    alt confirmed
+        B-->>U: 200 (unchanged)
+    else confirming
+        B-->>U: 202 (unchanged, nothing sent)
     end
-    Note over B: pending? hold ends later than now + PAYMENT_MIN_HOLD_LEFT? else 409
-    B->>P: Charge(order_id, customer, amount) — deadline PAYMENT_TIMEOUT, service token, x-request-id
-    P->>PDB: INSERT payment pending ON CONFLICT (order_id) DO NOTHING / load existing
-    P->>PDB: StartPaymentAttempt (attempts+1)
-    P->>K: POST /v1/charges, Idempotency-Key = payment id (retry + jitter, breaker)
-    alt bank answered
-        K-->>P: succeeded / declined
-        P->>PDB: BEGIN lock payment, update status, post ledger (charge) COMMIT
-        P-->>B: Payment SUCCEEDED / FAILED
-    else outcome unknown (timeouts, 5xx, breaker open)
-        P-->>B: UNAVAILABLE (pushback -1) / DEADLINE_EXCEEDED — payment stays pending
-        B-->>U: 503 + Retry-After: 2 (order stays pending; safe to retry)
-    end
-    alt FAILED
-        B-->>U: 402 (failure reason in detail)
-    else SUCCEEDED
-        B->>BDB: BEGIN GetOrderForUpdate, Order.Confirm, SellOrderSeats, UpdateOrder COMMIT
-        B-->>U: 200 confirmed
-    end
+    Note over B: pending and hold not expired, else 409
+    B->>BDB: order → confirming, extend hold (order + seats), INSERT order_sagas, INSERT outbox ChargeRequested — COMMIT
+    B-->>U: 202 confirming, Location, Retry-After: 1
+    BW->>BDB: relay: SELECT unpublished ORDER BY id (advisory lock)
+    BW->>K: payment.commands key=order_id (traceparent, x-request-id)
+    BW->>BDB: mark published
+    K->>PW: ChargeRequested
+    PW->>PDB: INSERT payment pending ON CONFLICT (order_id) DO NOTHING
+    PW->>Bank: POST /v1/charges, Idempotency-Key = payment id
+    Bank-->>PW: succeeded / declined
+    PW->>PDB: BEGIN payment status + ledger + outbox PaymentSucceeded|Failed COMMIT
+    PW->>K: relay: payment.events key=order_id
+    K->>BW: PaymentSucceeded
+    BW->>BDB: BEGIN inbox claim, lock order + saga, order confirmed, seats sold, saga completed COMMIT
+    U->>B: GET /v1/orders/{id}
+    B-->>U: 200 confirmed
 ```
 
 | Step | Detail |
 |---|---|
-| 1 | Authenticated; `GetOrder` (404; not owner/admin → 404). `confirmed` → return it as is (200). Not `pending` → 409 |
-| 2 | Hold must last at least `PAYMENT_MIN_HOLD_LEFT` (30 s) more → else 409 (`too little time left on the hold`) |
-| 3 | `PaymentGateway.Charge` (gRPC, deadline `PAYMENT_TIMEOUT`). Same order ⇒ same payment ⇒ same bank idempotency key, so calling confirm again never charges twice |
-| 4 | `FAILED` → 402 `payment-required`. Unknown outcome → 503 with `Retry-After` |
-| 5 | `SUCCEEDED` → transaction: `GetOrderForUpdate`, `Order.Confirm` (pending and not expired), `SellOrderSeats` (`UPDATE seats SET status='sold' … WHERE order_id=$1 AND status='held'`, must match the item count), `UpdateOrder` → 200 |
-| 6 | Step 5 fails because the order expired or was cancelled while paying → **compensate**: `PaymentGateway.Refund` → 409. Refund error → `REFUND FAILED` logged at ERROR for an operator (saga in Phase 4). Another order confirming the same request concurrently is not a conflict — the confirmed order is returned without refunding |
+| 1 | Authenticated; order loaded and locked (`GetOrderForUpdate`; not owner/admin → 404). `confirmed` → 200, `confirming` → 202, both unchanged. Other non-`pending` states or an expired hold → 409 |
+| 2 | `Order.StartConfirmation`: status `confirming`, `expires_at = now + SAGA_STEP_TIMEOUT × (SAGA_MAX_ATTEMPTS + 1)`; `ExtendOrderHold` moves `held_until` of the seats (must match the item count, else 409 — a seat was reclaimed) |
+| 3 | `Sagas.Create` (`awaiting_payment`, attempts 1, `deadline_at = now + SAGA_STEP_TIMEOUT`) and `PaymentCommands.RequestCharge` → `outbox_messages`, all in the same transaction |
+| 4 | 202 with the order (`status: confirming`), `Location: /v1/orders/{id}`, `Retry-After: 1`. The client polls `GET /v1/orders/{id}` until `confirmed` or `failed` |
+| 5 | Asynchronously: relay → `payment.commands` → payment charges → `payment.events` → saga step (see the diagram). A late, declined or timed-out payment ends as `failed` with `failure_reason`; money already taken is refunded automatically |
 
 | Status | When |
 |---|---|
-| 200 | Confirmed (now or before) |
-| 402 | Bank declined |
+| 200 | Already confirmed |
+| 202 | Payment started (or already running) |
 | 404 | Not found / not yours |
-| 409 | Not pending, hold almost over, or expired during payment (money refunded) |
-| 503 + `Retry-After` | Payment outcome unknown or payment service unreachable |
+| 409 | Not pending (cancelled, expired, failed) or the hold has expired |
+
+While an order is `confirming` it cannot be cancelled (409) and the expiry worker leaves it alone (it only expires `pending` orders);
+the saga owns it until it ends.
 
 ### `POST /v1/orders/{id}/cancel`
 
@@ -493,9 +496,21 @@ Same locking as confirm. `Order.Cancel` (pending only → else 409), then `Relea
 
 ---
 
-## Background worker — expiring holds
+## Background worker (booking)
 
-`cmd/worker` (`make run-worker`) runs every `WORKER_INTERVAL` (5 s):
+`services/booking/cmd/worker` (`make run-worker`) runs four independent jobs; one failing (e.g. Kafka down) does not stop the others,
+and a failed job restarts after 5 s.
+
+| Job | What |
+|---|---|
+| expire-orders | every `WORKER_INTERVAL`, below |
+| outbox-relay | publishes `outbox_messages` to Kafka ([ADR-0010](adr/0010-transactional-outbox.md)) |
+| saga-consumer | consumes `payment.events` into the saga (group `booking-checkout-saga`) |
+| saga-timeouts | acts on sagas past `deadline_at` ([payments.md › Checkout saga](payments.md#checkout-saga)) |
+
+### Expiring holds
+
+Every `WORKER_INTERVAL` (5 s):
 
 ```mermaid
 sequenceDiagram
@@ -521,7 +536,8 @@ sequenceDiagram
 
 ## Payment service — reconciliation worker
 
-`services/payment/cmd/worker` runs every `RECONCILE_INTERVAL` (30 s). Full description: [payments.md › Reconciliation](payments.md#reconciliation-payment-worker).
+`services/payment/cmd/worker` also consumes `payment.commands` and relays payment's outbox ([payments.md › Checkout saga](payments.md#checkout-saga)).
+Reconciliation runs every `RECONCILE_INTERVAL` (30 s). Full description: [payments.md › Reconciliation](payments.md#reconciliation-payment-worker).
 
 ```mermaid
 sequenceDiagram
@@ -532,9 +548,9 @@ sequenceDiagram
     loop each
         W->>K: GET /v1/charges/{payment id}
         alt found
-            W->>DB: settle (status + ledger, idempotent)
+            W->>DB: settle (status + ledger + outbox event, idempotent)
         else not found and older than RECONCILE_ABANDON_AFTER
-            W->>DB: AbandonPayment (only if still untouched)
+            W->>DB: AbandonPayment (only if still untouched) + outbox PaymentFailed
         end
     end
     W->>K: GET /v1/charges?since=now − window
@@ -565,7 +581,8 @@ sequenceDiagram
     Buyer->>API: POST /v1/orders (Idempotency-Key)
     API-->>Buyer: 201 pending order, seats held 10 min
     Buyer->>API: POST /v1/orders/{id}/confirm
-    API-->>Buyer: 200 confirmed (charged through the payment service), seats sold
+    API-->>Buyer: 202 confirming (saga started)
+    Note over API: booking-worker ⇄ Kafka ⇄ payment-worker charge the buyer
+    Buyer->>API: GET /v1/orders/{id}
+    API-->>Buyer: 200 confirmed, seats sold
 ```
-
-Phase 4 turns the confirm hand-over between booking and payment into a saga with an outbox.

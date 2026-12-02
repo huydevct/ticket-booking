@@ -6,7 +6,7 @@
 >
 > Cách dùng: tick `[x]` khi xong. Mỗi phase chỉ coi là xong khi đạt **"Xong khi"** và tự trả lời được **"Tự hỏi"**. Mỗi quyết định kiến trúc quan trọng ghi 1 ADR trong `docs/adr/`.
 
-**Tiến độ:** Phase 0 ☑ · 1 ☑ · 2 ☑ · 3 ☑ · 4 ☐ · 5 ☐ · 6 ☐ · 7 ☐ · 8 ☐ · 9 ☐ · 10 ☐
+**Tiến độ:** Phase 0 ☑ · 1 ☑ · 2 ☑ · 3 ☑ · 4 ☑ · 5 ☐ · 6 ☐ · 7 ☐ · 8 ☐ · 9 ☐ · 10 ☐
 
 ---
 
@@ -315,21 +315,74 @@ make down       # tắt (giữ data) — `make nuke` để xoá luôn data
 
 ## Phase 4 — Event-driven & Saga ⭐ (~2 tuần)
 
-- [ ] **Transactional outbox** + relay đẩy sang Redpanda
-- [ ] Consumer **idempotent** (inbox table / dedupe key)
-- [ ] Retry topic + **DLQ**
-- [ ] **Saga orchestration**: Hold → Payment → Confirm; lỗi → Release + Refund
-- [ ] Bảng trạng thái saga, xử lý timeout từng bước
-- [ ] Truyền trace context qua Kafka headers
-- [ ] Chọn partition key đúng để giữ thứ tự theo order
-- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
+- [x] **Transactional outbox** + relay đẩy sang Redpanda (`pkg/outbox`; một relay active nhờ advisory lock; CloudEvents headers; payload protobuf JSON từ `proto/payment/v1/messages.proto`) — [ADR-0010](adr/0010-transactional-outbox.md)
+- [x] Consumer **idempotent** (booking: inbox table `inbox_messages`; payment: dedupe theo `order_id` + tombstone) — [ADR-0012](adr/0012-kafka-consumer-delivery.md)
+- [x] Retry topic + **DLQ** (`<topic>.<group>.retry` / `.dlq`, `kafkax.Permanent` → DLQ ngay, panic được bắt)
+- [x] **Saga orchestration**: Hold → Payment → Confirm; lỗi → Release + Refund — booking điều phối, `confirm` trả **202** — [ADR-0011](adr/0011-checkout-saga-orchestration.md)
+- [x] Bảng trạng thái saga (`order_sagas`), xử lý timeout từng bước (hỏi payment qua gRPC `GetPayment` → gửi lại command → bù trừ)
+- [x] Truyền trace context qua Kafka headers (W3C `traceparent`: HTTP → outbox → Kafka → payment → outbox → Kafka → booking; `trace_id` trong log, `X-Trace-ID` trong response)
+- [x] Chọn partition key đúng để giữ thứ tự theo order (key = `order_id`)
+- [x] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
 
-**Xong khi:** kill payment giữa saga → hệ thống tự hồi phục về trạng thái nhất quán.
+**Xong khi:** kill payment giữa saga → hệ thống tự hồi phục về trạng thái nhất quán. ✅
+- `make chaos-saga` chạy 5 binary thật (mock bank lỗi ~18%, payment API + worker, booking API + worker) trên DB riêng
+  (`booking_chaos`, `payment_chaos`), 30 checkout, **kill -9 payment** ngay giữa saga rồi bật lại, chờ mọi saga kết thúc và kiểm tra
+  bất biến trên cả hai DB: order `confirmed` ⇔ payment `succeeded`; order `failed` ⇒ không bị trừ tiền hoặc đã refund; ghế `sold` ⇔ order
+  confirmed; không ghế nào bị giữ bởi order đã xong; ledger cân; không message nào kẹt trong outbox.
+  - Outage ngắn (5s): saga gửi lại charge → **30/30 confirmed**.
+  - Outage dài (40s, quá "độ kiên nhẫn" 20s của saga): 15 order đã xử lý trước khi kill → confirmed; 15 order còn lại → `failed/payment_timeout`,
+    payment khi sống lại xử lý backlog theo thứ tự (charge rồi refund) → **15 refunded**, ledger cân.
+- Test: `saga_test.go`, `pipeline_test.go` (Redpanda thật), `commands_test.go`, `pkg/kafkax`, `pkg/outbox`.
 
 **Tự hỏi:**
-- Vì sao "ghi DB rồi publish" là sai (dual-write)?
-- Kafka "exactly-once" thực chất bảo đảm tới đâu?
-- Orchestration vs choreography — chọn cái nào, khi nào?
+- **Vì sao "ghi DB rồi publish" là sai (dual-write)?**
+
+  > Vì đó là hai thao tác trên **hai hệ thống không có transaction chung**, và giữa chúng luôn có một khoảnh khắc mà crash sẽ làm hai bên lệch nhau:
+  >
+  > | Thứ tự | Crash ở giữa | Hậu quả |
+  > |---|---|---|
+  > | commit DB → publish | process chết / Kafka sập / network partition | order `confirming` mãi mãi, payment không bao giờ biết → mất message |
+  > | publish → commit DB | commit lỗi (deadlock, constraint, DB failover) | payment trừ tiền cho một order *không tồn tại* → message "ma" |
+  >
+  > Retry không cứu được: process đã chết thì không còn ai để retry, và message nằm trong RAM đã mất. "Publish trong transaction, rollback nếu
+  > publish lỗi" cũng sai: publish thành công rồi `COMMIT` mới lỗi thì message đã đi.
+  >
+  > Cách sửa là biến hai thao tác thành **một**: ghi message vào bảng `outbox_messages` **trong cùng transaction** với thay đổi trạng thái.
+  > Postgres bảo đảm có cả hai hoặc không có gì. Relay publish sau đó và có thể publish lại khi crash → chuyển bài toán "mất message" thành
+  > "message lặp", mà message lặp thì xử lý được bằng consumer idempotent. Trong code: `RequestCharge`/`Publish` chỉ dùng được trong
+  > `UnitOfWork.Do`, ngoài transaction chúng trả lỗi — không thể vô tình dual-write.
+
+- **Kafka "exactly-once" thực chất bảo đảm tới đâu?**
+
+  > Chỉ **trong phạm vi Kafka**. Gồm hai phần:
+  > 1. **Idempotent producer** (`enable.idempotence`, franz-go bật mặc định): broker dedupe theo `(producer id, sequence)` → retry của producer
+  >    không ghi trùng *trong một phiên producer*. Producer restart (ID mới) hoặc relay publish lại sau crash thì vẫn trùng.
+  > 2. **Transactions** + consumer `isolation.level=read_committed`: một chu trình *consume → produce → commit offset* là nguyên tử —
+  >    đúng cho stream processing Kafka → Kafka (Kafka Streams).
+  >
+  > Nó **không** bao trùm side effect bên ngoài: ghi Postgres, gọi bank, gửi email. Consumer có thể ghi DB xong rồi chết trước khi commit offset
+  > → message được giao lại → side effect chạy lần hai. Không có cơ chế nào của Kafka ngăn được điều đó.
+  >
+  > Thứ thực sự đạt được là **effectively-once = at-least-once delivery + xử lý idempotent**:
+  > - booking: inbox `(consumer, message_id)` được claim **trong cùng transaction** với thay đổi trạng thái → message lặp bị bỏ qua nguyên tử;
+  > - payment: idempotent theo `order_id` (một payment/order), bank idempotent theo `payment.id`, state machine bỏ qua transition đã làm;
+  > - saga bỏ qua event không hợp lệ với trạng thái hiện tại (event lặp, đến muộn, ngược thứ tự qua retry topic).
+
+- **Orchestration vs choreography — chọn cái nào, khi nào?**
+
+  > | | Orchestration | Choreography |
+  > |---|---|---|
+  > | Luồng nằm ở | một service (orchestrator) — ở đây `SagaService` của booking + bảng `order_sagas` | rải rác trong các consumer, mỗi service phản ứng với event |
+  > | "Order X đang ở đâu, chờ gì?" | một câu SQL | phải ghép log/trace của nhiều service |
+  > | Timeout, bù trừ | orchestrator có deadline từng bước, quyết định bù | khó: ai phát hiện "không ai trả lời"? |
+  > | Coupling | orchestrator biết contract của các participant | lỏng hơn: chỉ biết event |
+  > | Hợp khi | luồng nghiệp vụ có thứ tự, cần bù trừ, nhiều bước (checkout, booking du lịch) | phản ứng độc lập, không cần kết quả chung (gửi email, cập nhật search index, analytics) |
+  >
+  > Chọn **orchestration** cho checkout vì nó cần đúng những thứ choreography làm kém: deadline từng bước, retry, bù trừ có điều kiện
+  > (refund chỉ khi đã trừ tiền, `seats_lost` khi thanh toán xong mà ghế đã mất), và một nơi để xem trạng thái.
+  > Payment vẫn là participant "ngốc" và idempotent — không biết gì về ghế hay order.
+  > Hai cách thường **đi cùng nhau**: những việc *sau* khi order confirmed (vé điện tử, email, cập nhật realtime ở Phase 5) sẽ là
+  > choreography — service đó tự nghe `payment.events`/event của booking, không cần booking điều phối.
 
 ---
 

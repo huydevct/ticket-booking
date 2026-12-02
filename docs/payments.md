@@ -4,26 +4,35 @@ How the system charges money: the payment service, its gRPC API, the double-entr
 and everything that keeps money correct when the bank is slow or broken.
 
 Decisions and trade-offs: [ADR-0007](adr/0007-payment-service-grpc.md) (service + gRPC),
-[ADR-0008](adr/0008-double-entry-ledger.md) (ledger), [ADR-0009](adr/0009-payment-resilience.md) (retries, breaker, reconciliation).
+[ADR-0008](adr/0008-double-entry-ledger.md) (ledger), [ADR-0009](adr/0009-payment-resilience.md) (retries, breaker, reconciliation),
+[ADR-0010](adr/0010-transactional-outbox.md) (outbox), [ADR-0011](adr/0011-checkout-saga-orchestration.md) (checkout saga),
+[ADR-0012](adr/0012-kafka-consumer-delivery.md) (Kafka consumers).
 
 ## Components
 
 ```
-client ──HTTP──▶ booking-api ──gRPC (service token, deadline, x-request-id)──▶ payment-api :9090 ──HTTP (Idempotency-Key)──▶ mockbank :9200
-                     │                                                            │  admin :9091 (/metrics, /readyz)
-                     ▼                                                            ▼
-               booking DB                                                    payment DB ◀── payment-worker (reconciliation, admin :9092)
-                                                                                               │
-                                                                                               └──HTTP──▶ mockbank
+client ──HTTP──▶ booking-api ─▶ booking DB (order + saga + outbox, one tx)
+                                     │ booking-worker: outbox relay
+                                     ▼
+                     Kafka payment.commands ──▶ payment-worker ──HTTP (Idempotency-Key)──▶ mockbank :9200
+                                                    │ settle: payment + ledger + outbox (one tx)
+                                                    ▼                                  ▲
+                                                payment DB ◀── reconciliation ─────────┘
+                                                    │ payment-worker: outbox relay
+                     Kafka payment.events ◀─────────┘
+                           │
+                           ▼ booking-worker: saga consumer (inbox dedupe) · saga timeouts ──gRPC GetPayment──▶ payment-api :9090
 ```
 
 | Binary | Source | Role |
 |---|---|---|
 | `payment-api` | `services/payment/cmd/api` | gRPC `payment.v1.PaymentService`, standard gRPC health service, optional reflection; admin HTTP port with `/metrics`, `/healthz`, `/readyz` |
-| `payment-worker` | `services/payment/cmd/worker` | Reconciliation every `RECONCILE_INTERVAL` |
+| `payment-worker` | `services/payment/cmd/worker` | Consumes `payment.commands` (charge, refund), relays its outbox to `payment.events`, reconciles every `RECONCILE_INTERVAL`; admin `:9092` |
 | `payment-mockbank` | `services/payment/cmd/mockbank` | Fake card acquirer with latency and failure injection |
 
 Only booking may call the payment API (allowlist `ALLOWED_CALLERS`); it is never exposed publicly.
+Since Phase 4 booking charges and refunds **through Kafka** (see [Checkout saga](#checkout-saga)) and uses gRPC only to read a payment's status
+(`GetPayment`) when a saga step times out. `Charge`/`Refund` stay in the gRPC API for operators and tests; they emit the same events.
 
 ## gRPC API
 
@@ -42,7 +51,8 @@ Payment states:
 ```
 PENDING ──bank ok──▶ SUCCEEDED ──refund──▶ REFUNDED
    ├────declined───▶ FAILED (failure_reason = bank decline code, e.g. insufficient_funds)
-   └────abandoned──▶ FAILED (failure_reason = abandoned: the bank never saw it)
+   ├────abandoned──▶ FAILED (failure_reason = abandoned: the bank never saw it)
+(none) ──RefundRequested──▶ FAILED (failure_reason = cancelled: tombstone, the order was given up before any charge)
 FAILED ──▶ SUCCEEDED only when reconciliation finds the bank charged it after all (the bank wins)
 ```
 
@@ -60,7 +70,7 @@ grpcurl -plaintext localhost:9090 describe payment.v1.PaymentService
 grpcurl -plaintext localhost:9090 grpc.health.v1.Health/Check
 ```
 
-Business calls need a token; the easiest way to exercise them is through booking (`POST /v1/orders/{id}/confirm`).
+Business calls need a token; the easiest way to exercise payments is through booking (`POST /v1/orders/{id}/confirm`).
 
 ### Server pipeline
 
@@ -120,6 +130,7 @@ The bank is the source of truth for whether money moved. Every run:
 
 1. **Resolve stale pending payments** (older than `RECONCILE_PENDING_GRACE`): look the key up at the bank.
    Found → settle (`resolved`). Not found and older than `RECONCILE_ABANDON_AFTER` → `failed/abandoned`.
+   Both write the outcome event (`PaymentSucceeded` / `PaymentFailed`) to the outbox in the same transaction, so the saga learns about it.
 2. **Compare with the bank's charges** of the last `RECONCILE_WINDOW`: settle payments that are behind the bank
    (`resolved` if pending, `healed` if a final status was wrong), report `orphan_charge`, `amount_mismatch`, `status_conflict`,
    and settled payments the bank does not know (`missing_at_bank`).
@@ -166,20 +177,75 @@ curl -s -X PUT localhost:9200/admin/faults -d '{"latency_max": "300ms"}'        
 curl -s localhost:9200/v1/charges | jq                                                     # what the bank holds
 ```
 
-## Confirming an order (booking side)
+## Checkout saga
 
-`POST /v1/orders/{id}/confirm` → `ConfirmOrder`:
+Booking orchestrates checkout as a saga ([ADR-0011](adr/0011-checkout-saga-orchestration.md)); payment is an idempotent participant.
+Contract: [`proto/payment/v1/messages.proto`](../proto/payment/v1/messages.proto).
 
-1. Load the order (owner or admin). Confirmed → return it (idempotent). Not pending → 409.
-2. Refuse if the hold ends within `PAYMENT_MIN_HOLD_LEFT` (409): the payment must not outlive the hold.
-3. `Charge` over gRPC with `PAYMENT_TIMEOUT` (the deadline propagates to payment and on to the bank). **No DB transaction is open meanwhile.**
-4. Outcome: `FAILED` → **402**; unknown (`UNAVAILABLE`/`DEADLINE_EXCEEDED`) → **503 + Retry-After**, order stays pending, confirming again is safe.
-5. `SUCCEEDED` → transaction: confirm the order, sell its seats → 200.
-6. If the order expired or was cancelled while paying → `Refund` (compensation) → 409. If the refund fails it is logged as
-   `REFUND FAILED` for an operator; Phase 4 replaces this with a saga and an outbox.
+| Topic | Direction | Messages | Consumer group |
+|---|---|---|---|
+| `payment.commands` | booking → payment | `ChargeRequested{order_id, customer_id, amount}`, `RefundRequested{…, reason}` | `payment-commands` |
+| `payment.events` | payment → booking | `PaymentSucceeded{order_id, payment_id, amount}`, `PaymentFailed{…, reason}`, `PaymentRefunded{…}` | `booking-checkout-saga` |
 
-booking's gRPC client retries only `UNAVAILABLE` without pushback (transport failures such as a restarting payment pod), at most 3 attempts,
-with `retryThrottling`. Sequence diagram: [api-flows.md › confirm](api-flows.md#post-v1ordersidconfirm).
+Every message is keyed by `order_id` (all messages of an order are in one partition, in order), carries CloudEvents headers
+(`ce_id`, `ce_type` = proto full name, `ce_source`, `ce_time`), `traceparent` and `x-request-id`; the value is protobuf JSON (proto field names).
+Failed messages go to `<topic>.<group>.retry`, then `<topic>.<group>.dlq` ([ADR-0012](adr/0012-kafka-consumer-delivery.md)).
+
+### Booking (orchestrator)
+
+```
+order:  pending ──confirm──▶ confirming ──PaymentSucceeded──▶ confirmed (seats sold)
+                                  └──PaymentFailed / timeout / seats lost──▶ failed (seats released, failure_reason)
+saga:   awaiting_payment ──succeeded──▶ completed
+              ├──declined──▶ aborted
+              └──timeout (attempts used up) / seats lost──▶ compensating ──refunded|failed──▶ compensated
+```
+
+1. `POST /v1/orders/{id}/confirm`, **one transaction**: order `pending → confirming`, hold extended to
+   `now + SAGA_STEP_TIMEOUT × (SAGA_MAX_ATTEMPTS + 1)`, saga `awaiting_payment` with `deadline_at = now + SAGA_STEP_TIMEOUT`,
+   `ChargeRequested` in the outbox → **202** (`Location`, `Retry-After: 1`). Confirming a `confirming` order returns 202 again (nothing sent);
+   a `confirmed` one returns 200.
+2. Payment events (booking worker, consumer group `booking-checkout-saga`), one transaction each: claim the message ID in the inbox
+   (duplicate → skip), lock the order, then the saga, apply:
+
+   | Saga state | Event | Result |
+   |---|---|---|
+   | `awaiting_payment` | `PaymentSucceeded` | order `confirmed`, seats `sold`, saga `completed`. If the seats were reclaimed meanwhile: order `failed/seats_lost`, `RefundRequested`, saga `compensating` |
+   | `awaiting_payment` | `PaymentFailed` | order `failed/payment_declined:<reason>`, seats released, saga `aborted` |
+   | `compensating` | `PaymentRefunded`, `PaymentFailed` | saga `compensated` |
+   | anything else | any | ignored (duplicate, late or reordered) |
+
+3. Timeouts (booking worker, every `min(WORKER_INTERVAL, SAGA_STEP_TIMEOUT/5)`): for each saga past `deadline_at`
+   - ask payment `GetPayment` over gRPC (optional, outside any transaction): `SUCCEEDED`/`FAILED` → apply as if the event had arrived;
+   - otherwise, attempts left → re-send `ChargeRequested` (same order: payment does not charge twice), `attempts + 1`, new deadline;
+   - attempts used up → order `failed/payment_timeout`, seats released, `RefundRequested`, saga `compensating`;
+   - `compensating` past its deadline → re-send `RefundRequested` with a growing delay; logged at ERROR once it exceeds `SAGA_MAX_ATTEMPTS`.
+
+Metric: `checkout_saga_transitions_total{from, to}`.
+
+### Payment (participant)
+
+| Command | Payment state | Action |
+|---|---|---|
+| `ChargeRequested` | none or `pending` | `Charge` (idempotent per order, bank call with the payment ID as idempotency key); `settle` writes the outcome event |
+| `ChargeRequested` | final | announce the outcome again (the saga re-sent the command) — never charges twice |
+| `RefundRequested` | `succeeded` | refund at the bank; `settle` writes `PaymentRefunded` |
+| `RefundRequested` | `failed`, `refunded` | announce the outcome again |
+| `RefundRequested` | none | create a **tombstone** payment `failed/cancelled` + `PaymentFailed`: a `ChargeRequested` still waiting in the retry topic will find it and not charge |
+| `RefundRequested` | `pending` | do nothing; reconciliation settles the payment and the saga asks again |
+
+Error classification: invalid or malformed command, or a conflicting amount/customer → `kafkax.Permanent` → DLQ.
+Bank outcome unknown, database errors, timeouts → retry topic (the bank call is idempotent).
+
+### Guarantees
+
+- **No dual write**: every state change and its message are committed together (outbox, [ADR-0010](adr/0010-transactional-outbox.md)).
+- **Never charged twice**: one payment per order, bank idempotency key, re-sent commands only re-announce.
+- **Never charged without a ticket**: an order that fails after payment took the money requests a refund, and the saga keeps asking until
+  payment confirms it. A charge that arrives after the order was given up hits the tombstone.
+- **Never a ticket without payment**: seats are sold only by `PaymentSucceeded`.
+- Verified by `make chaos-saga`: payment is killed (`SIGKILL`) in the middle of 30 checkouts, restarted, and the invariants are checked
+  across both databases ([development.md › Chaos test](development.md#chaos-test-checkout-saga)).
 
 ## Observability
 
@@ -191,5 +257,14 @@ with `retryThrottling`. Sequence diagram: [api-flows.md › confirm](api-flows.m
 | `bank_request_duration_seconds{operation}` | Attempt latency |
 | `bank_circuit_breaker_state` | 0 closed, 1 open, 2 half-open |
 
+| Metric (both workers: payment `:9092`, booking `:9093`) | |
+|---|---|
+| `outbox_published_total`, `outbox_pending_messages`, `outbox_oldest_pending_age_seconds` | Outbox relay throughput and lag (alert on age) |
+| `kafka_consumer_messages_total{topic, outcome}` | `ok`, `retried`, `dead_lettered` |
+| `kafka_consumer_handle_seconds{topic}` | Handler latency |
+| `checkout_saga_transitions_total{from, to}` (booking) | Saga state changes, e.g. `awaiting_payment → compensating` = payment timeouts |
+| `reconciliation_findings_total{kind}`, `reconciliation_runs_total{result}` (payment) | Reconciliation |
+
 Log lines to look for: `bank outcome unknown` (WARN), `bank circuit breaker changed state` (WARN), `reconciliation finding` (INFO/WARN/ERROR),
-and on booking `REFUND FAILED` (ERROR).
+`message dead-lettered` (ERROR), `outbox relay: publish failed` (ERROR), and on booking `saga transition` and refunds still unanswered
+after `SAGA_MAX_ATTEMPTS` (ERROR). Every line carries `trace_id`, so `grep <trace_id>` across both services shows one checkout end to end.

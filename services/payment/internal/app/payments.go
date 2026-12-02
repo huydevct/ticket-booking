@@ -136,8 +136,8 @@ func (s *Service) unknown(ctx context.Context, op string, p domain.Payment, err 
 	return err
 }
 
-// settle records what the bank says about a payment: status change plus ledger postings, in one
-// transaction. It is idempotent and is used by Charge, Refund and reconciliation alike.
+// settle records what the bank says about a payment: status change, ledger postings and the
+// outcome event (outbox), in one transaction. It is idempotent and is used by Charge, Refund and reconciliation alike.
 //
 // It runs detached from the caller's cancellation: if the bank charged the customer, losing that
 // fact because our caller timed out a millisecond later would leave money unaccounted for.
@@ -190,6 +190,10 @@ func (s *Service) settle(ctx context.Context, paymentID uuid.UUID, charge BankCh
 		}
 		if changed {
 			if err := repos.Payments.Update(ctx, p); err != nil {
+				return err
+			}
+			// Same transaction: the saga hears about the change exactly when it is committed.
+			if err := repos.Events.Publish(ctx, p); err != nil {
 				return err
 			}
 		}

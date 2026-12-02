@@ -22,10 +22,13 @@ import (
 	"github.com/getkin/kin-openapi/routers"
 	"github.com/getkin/kin-openapi/routers/gorillamux"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/huydevct/ticket-booking/pkg/clock"
+	"github.com/huydevct/ticket-booking/pkg/testkit/redpandatest"
+	"github.com/huydevct/ticket-booking/pkg/tracing"
 	"github.com/huydevct/ticket-booking/services/booking/api"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/authn"
-	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/paymentgrpc"
 	"github.com/huydevct/ticket-booking/services/booking/internal/app"
 	"github.com/huydevct/ticket-booking/services/booking/internal/config"
 	"github.com/huydevct/ticket-booking/services/booking/internal/server"
@@ -36,6 +39,7 @@ import (
 var (
 	testDB     *pgtest.DB
 	testValkey *vktest.Server
+	testKafka  *redpandatest.Cluster
 )
 
 func TestMain(m *testing.M) {
@@ -54,7 +58,15 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	if testKafka, err = redpandatest.Start(context.Background()); err != nil {
+		testValkey.Close()
+		testDB.Close()
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	tracing.Setup("booking-e2e")
 	code := m.Run()
+	testKafka.Close()
 	testValkey.Close()
 	testDB.Close()
 	os.Exit(code)
@@ -68,12 +80,13 @@ type env struct {
 	url      string
 	clock    *clock.Manual
 	srv      *server.Server
+	worker   *server.Worker
 	router   routers.Router
-	payments *fakePayments
+	payments *paymentStatuses
 }
 
-// paymentTimeout is short so tests of a slow payment service run fast.
-const paymentTimeout = 500 * time.Millisecond
+// sagaCfg is the checkout saga configuration of the tests.
+var sagaCfg = config.Saga{StepTimeout: 30 * time.Second, MaxAttempts: 3}
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
@@ -99,13 +112,11 @@ func newEnvWithStrategy(t *testing.T, strategy string) *env {
 			AccessTokenTTL:  15 * time.Minute,
 			RefreshTokenTTL: 24 * time.Hour,
 		},
-		Orders:  config.Orders{HoldStrategy: strategy, HoldTTL: 10 * time.Minute, SeatLockTTL: 5 * time.Second},
-		Payment: config.Payment{Timeout: paymentTimeout, MinHoldLeft: 30 * time.Second},
+		Orders: config.Orders{HoldStrategy: strategy, HoldTTL: 10 * time.Minute, SeatLockTTL: 5 * time.Second},
+		Saga:   sagaCfg,
 	}
-	fake, paymentConn := startFakePayments(t)
 	srv, err := server.New(server.Deps{
 		Config: cfg, Pool: testDB.Pool, Valkey: testValkey.Client, Clock: clk,
-		Payments:       paymentgrpc.New(paymentConn, cfg.Payment.Timeout),
 		Logger:         slog.New(slog.DiscardHandler),
 		PasswordParams: authn.Argon2idParams{Memory: 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32},
 	})
@@ -127,7 +138,28 @@ func newEnvWithStrategy(t *testing.T, strategy string) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &env{t: t, url: ts.URL, clock: clk, srv: srv, router: router, payments: fake}
+	payments := &paymentStatuses{}
+	worker, err := server.NewWorker(server.WorkerDeps{
+		Config: config.Worker{
+			Interval: time.Second, BatchSize: 100, Saga: sagaCfg,
+			Kafka:  config.Kafka{Brokers: testKafka.Brokers, Partitions: 3, ConsumerMaxAttempts: 3, ConsumerRetryDelay: 200 * time.Millisecond},
+			Outbox: config.Outbox{PollInterval: 20 * time.Millisecond, BatchSize: 100},
+		},
+		Pool: testDB.Pool, Producer: noProducer{}, Payments: payments, Clock: clk,
+		Logger: testLogger(), Registry: prometheus.NewRegistry(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &env{t: t, url: ts.URL, clock: clk, srv: srv, worker: worker, router: router, payments: payments}
+}
+
+// testLogger shows the app's logs with -v only.
+func testLogger() *slog.Logger {
+	if testing.Verbose() {
+		return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	return slog.New(slog.DiscardHandler)
 }
 
 type response struct {

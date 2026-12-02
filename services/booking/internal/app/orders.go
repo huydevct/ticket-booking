@@ -18,26 +18,22 @@ import (
 
 // OrderService places, confirms and cancels orders. Placing an order holds its seats.
 type OrderService struct {
-	repos    Repositories
-	uow      UnitOfWork
-	holder   SeatHolder
-	locker   SeatLocker // only for the redis strategy; nil otherwise
-	payments PaymentGateway
-	clock    Clock
-	ttl      time.Duration
-	minLeft  time.Duration
-	logger   *slog.Logger
+	repos  Repositories
+	uow    UnitOfWork
+	holder SeatHolder
+	locker SeatLocker // only for the redis strategy; nil otherwise
+	clock  Clock
+	ttl    time.Duration
+	saga   SagaConfig
+	logger *slog.Logger
 }
 
 // OrderServiceConfig configures an OrderService.
 type OrderServiceConfig struct {
-	Holder   SeatHolder
-	Locker   SeatLocker // required when Holder is RedisHolder
-	Payments PaymentGateway
-	HoldTTL  time.Duration
-	// MinHoldLeft refuses to start a payment when the hold expires sooner than this, so the
-	// payment cannot outlive the hold (which would force a refund).
-	MinHoldLeft time.Duration
+	Holder  SeatHolder
+	Locker  SeatLocker // required when Holder is RedisHolder
+	HoldTTL time.Duration
+	Saga    SagaConfig
 }
 
 // NewOrderService builds an OrderService.
@@ -48,12 +44,12 @@ func NewOrderService(repos Repositories, uow UnitOfWork, clk Clock, logger *slog
 	if cfg.Holder.Name() == StrategyRedis && cfg.Locker == nil {
 		return nil, errors.New("order service: the redis strategy requires a seat locker")
 	}
-	if cfg.Payments == nil {
-		return nil, errors.New("order service: a payment gateway is required")
+	if err := cfg.Saga.validate(); err != nil {
+		return nil, fmt.Errorf("order service: %w", err)
 	}
 	return &OrderService{
-		repos: repos, uow: uow, holder: cfg.Holder, locker: cfg.Locker, payments: cfg.Payments,
-		clock: clk, ttl: cfg.HoldTTL, minLeft: cfg.MinHoldLeft, logger: logger,
+		repos: repos, uow: uow, holder: cfg.Holder, locker: cfg.Locker,
+		clock: clk, ttl: cfg.HoldTTL, saga: cfg.Saga, logger: logger,
 	}, nil
 }
 
@@ -195,92 +191,35 @@ func (s *OrderService) GetOrder(ctx context.Context, p Principal, id uuid.UUID) 
 	return o, nil
 }
 
-// ConfirmOrder pays for a pending order through the payment service, then marks it confirmed and
-// its seats sold. It is safe to repeat: the charge is idempotent per order, and confirming a
-// confirmed order returns it unchanged.
+// ConfirmOrder starts paying for a pending order and returns at once with the order "confirming":
+// the payment runs asynchronously as a saga (see SagaService). The client polls the order until
+// it is "confirmed" or "failed".
 //
-// The payment call happens OUTSIDE any database transaction — holding row locks while waiting for
-// another service (and a bank) would block the expiry worker and other requests on the same rows.
-// The price is a race: the hold can expire, or the user can cancel, while the charge is in flight.
-// That case is compensated by refunding the charge.
+// In ONE transaction it moves the order to confirming, extends the seat hold for the whole saga,
+// creates the saga and writes the ChargeRequested command to the outbox. Either all of it happens
+// or none — there is no state in which the order waits for a payment nobody asked for.
+//
+// Repeating the call is safe: a confirming or confirmed order is returned unchanged.
 func (s *OrderService) ConfirmOrder(ctx context.Context, p Principal, id uuid.UUID) (domain.Order, error) {
-	o, err := s.GetOrder(ctx, p, id)
-	if err != nil {
-		return domain.Order{}, err
-	}
-	switch o.Status {
-	case domain.OrderConfirmed:
-		return o, nil
-	case domain.OrderPending:
-	case domain.OrderCancelled, domain.OrderExpired:
-		return domain.Order{}, domain.Conflict(fmt.Sprintf("order is %s; only pending orders can be confirmed", o.Status))
-	}
-	if left := o.ExpiresAt.Sub(s.clock.Now()); left < s.minLeft {
-		if left <= 0 {
-			return domain.Order{}, domain.Conflict("order has expired")
+	return s.mutate(ctx, p, id, func(ctx context.Context, repos Repositories, o *domain.Order, now time.Time) error {
+		if o.Status == domain.OrderConfirming || o.Status == domain.OrderConfirmed {
+			return nil
 		}
-		return domain.Order{}, domain.Conflict("the seat hold expires too soon to complete a payment; place a new order")
-	}
-
-	res, err := s.payments.Charge(ctx, ChargeRequest{OrderID: o.ID, CustomerID: o.UserID, Amount: o.TotalAmount, Currency: o.Currency})
-	if errors.Is(err, ErrPaymentUnavailable) {
-		return domain.Order{}, domain.Unavailable("the payment could not be completed right now; it is safe to confirm again")
-	}
-	if err != nil {
-		return domain.Order{}, fmt.Errorf("charge order %s: %w", o.ID, err)
-	}
-	switch res.Status {
-	case PaymentSucceeded:
-	case PaymentFailed:
-		return domain.Order{}, domain.PaymentRequired("the payment was declined: " + res.FailureReason)
-	case PaymentRefunded:
-		return domain.Order{}, domain.Conflict("the payment for this order was refunded")
-	case PaymentPending:
-		return domain.Order{}, domain.Unavailable("the payment is still being processed; it is safe to confirm again")
-	}
-
-	confirmed, err := s.mutate(ctx, p, id, func(ctx context.Context, repos Repositories, o *domain.Order, now time.Time) error {
-		if err := o.Confirm(now); err != nil {
+		if err := o.StartConfirmation(now.Add(s.saga.holdFor()), now); err != nil {
 			return err
 		}
-		n, err := repos.Seats.SellOrderSeats(ctx, o.ID)
+		n, err := repos.Seats.ExtendOrderHold(ctx, o.ID, o.ExpiresAt)
 		if err != nil {
 			return err
 		}
 		if n != len(o.Items) {
 			return domain.Conflict("the order no longer holds all of its seats")
 		}
-		return nil
+		if err := repos.Sagas.Create(ctx, domain.NewSaga(o.ID, now.Add(s.saga.StepTimeout), now)); err != nil {
+			return err
+		}
+		return repos.PaymentCommands.RequestCharge(ctx, *o)
 	})
-	if errors.Is(err, domain.ErrConflict) && s.cannotBeConfirmed(ctx, id) {
-		return domain.Order{}, s.compensate(ctx, o, err)
-	}
-	return confirmed, err // other errors (e.g. a transient DB conflict): the client retries, the charge replays
-}
-
-// cannotBeConfirmed reports whether the order has left the pending state or expired for good.
-func (s *OrderService) cannotBeConfirmed(ctx context.Context, id uuid.UUID) bool {
-	o, err := s.repos.Orders.Get(ctx, id)
-	if err != nil {
-		return false
-	}
-	return o.Status != domain.OrderPending || !s.clock.Now().Before(o.ExpiresAt)
-}
-
-// compensate refunds a charge whose order could not be confirmed (expired or cancelled meanwhile).
-func (s *OrderService) compensate(ctx context.Context, o domain.Order, cause error) error {
-	// The client may be gone, but the refund must still happen.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	s.logger.WarnContext(ctx, "order paid but not confirmable; refunding",
-		slog.String("order_id", o.ID.String()), slog.Any("cause", cause))
-	if _, err := s.payments.Refund(ctx, o.ID); err != nil {
-		// Until Phase 4 (saga + outbox) there is no automatic retry: this needs an operator.
-		s.logger.ErrorContext(ctx, "REFUND FAILED: order paid but not confirmed; refund it manually",
-			slog.String("order_id", o.ID.String()), slog.Any("error", err))
-		return domain.Conflict("the order could not be confirmed after payment; the refund is delayed and will be handled")
-	}
-	return domain.Conflict("the order could not be confirmed after payment (" + cause.Error() + "); the payment was refunded")
 }
 
 // CancelOrder cancels a pending order and releases its seats.

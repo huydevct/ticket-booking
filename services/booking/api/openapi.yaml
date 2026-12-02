@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Ticket Booking — Booking API
-  version: 0.3.0
+  version: 0.4.0
   description: |
     Booking service of the ticket-booking system: accounts, venues, events and seat maps.
 
@@ -440,29 +440,40 @@ paths:
       tags: [orders]
       summary: Confirm (pay for) a pending order
       description: |
-        Charges the order total through the payment service, then marks the order `confirmed` and its seats `sold`.
+        Starts paying for the order and returns at once. Payment runs asynchronously (checkout saga):
+        the order is `confirming` until it becomes `confirmed` (seats `sold`) or `failed`
+        (seats released; `failure_reason` says why, and any money taken is refunded automatically).
+        Poll `GET /v1/orders/{id}` (see `Location` and `Retry-After`).
 
-        Safe to repeat: the charge is idempotent per order (a customer is never charged twice), and
-        confirming an already confirmed order returns it unchanged.
+        - **202** payment started (or still running): the order is `confirming`.
+        - **200** the order is already `confirmed`.
+        - **409** the order is not pending (cancelled, expired, failed) or its hold has expired.
 
-        - **402** the payment was declined. The order stays pending (cancel it or let it expire).
-        - **409** the order is not pending, its hold has expired or expires too soon to pay
-          (`PAYMENT_MIN_HOLD_LEFT`), or it expired/was cancelled while paying — then the charge is refunded.
-        - **503** the payment outcome is not known yet (payment service or bank unavailable or slow).
-          The order stays pending; confirm again after `Retry-After` seconds.
+        Safe to repeat: confirming a `confirming` or `confirmed` order returns it unchanged, and the
+        customer is never charged twice for one order.
       operationId: confirmOrder
       responses:
         "200":
-          description: Confirmed order
+          description: The order is confirmed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "202":
+          description: Payment started; the order is `confirming`
+          headers:
+            Location:
+              description: The order to poll
+              schema: { type: string }
+            Retry-After:
+              description: Seconds to wait before polling
+              schema: { type: integer }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Order" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "402": { $ref: "#/components/responses/PaymentRequired" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
-        "503": { $ref: "#/components/responses/ServiceUnavailable" }
 
   /v1/orders/{id}/cancel:
     parameters:
@@ -552,20 +563,6 @@ components:
           schema: { $ref: "#/components/schemas/Problem" }
     Conflict:
       description: Request conflicts with the current state of the resource
-      content:
-        application/problem+json:
-          schema: { $ref: "#/components/schemas/Problem" }
-    PaymentRequired:
-      description: The payment was declined
-      content:
-        application/problem+json:
-          schema: { $ref: "#/components/schemas/Problem" }
-    ServiceUnavailable:
-      description: A dependency is temporarily unavailable; the request is safe to retry
-      headers:
-        Retry-After:
-          description: Seconds to wait before retrying
-          schema: { type: integer }
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -756,7 +753,10 @@ components:
           items: { type: string, format: uuid }
     OrderStatus:
       type: string
-      enum: [pending, confirmed, cancelled, expired]
+      enum: [pending, confirming, confirmed, cancelled, expired, failed]
+      description: |
+        `pending` seats held, not paid · `confirming` payment running · `confirmed` paid, seats sold ·
+        `cancelled` by the buyer · `expired` hold ran out · `failed` payment declined or timed out (see `failure_reason`)
     OrderItem:
       type: object
       required: [seat_id, price]
@@ -770,11 +770,18 @@ components:
         id: { type: string, format: uuid }
         event_id: { type: string, format: uuid }
         status: { $ref: "#/components/schemas/OrderStatus" }
+        failure_reason:
+          type: string
+          description: |
+            Why a `failed` order failed: `payment_declined:<bank reason>` (e.g. `payment_declined:insufficient_funds`),
+            `payment_timeout` (no answer from the payment service in time; refunded if charged) or
+            `seats_lost` (paid after the hold had ended; refunded).
+          example: payment_declined:insufficient_funds
         items:
           type: array
           items: { $ref: "#/components/schemas/OrderItem" }
         total_amount: { type: integer, format: int64 }
         currency: { type: string, example: VND }
-        expires_at: { type: string, format: date-time, description: Seats are held until this time while the order is pending }
+        expires_at: { type: string, format: date-time, description: Seats are held until this time while the order is pending (extended while confirming) }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }

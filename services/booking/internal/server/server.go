@@ -26,7 +26,6 @@ type Deps struct {
 	Config         config.Config
 	Pool           *pgxpool.Pool
 	Valkey         *redis.Client // nil when VALKEY_URL is not set
-	Payments       app.PaymentGateway
 	Clock          clock.Clock
 	Logger         *slog.Logger
 	PasswordParams authn.Argon2idParams
@@ -42,7 +41,7 @@ type Server struct {
 
 // New assembles the application.
 func New(d Deps) (*Server, error) {
-	store := postgres.NewStore(d.Pool)
+	store := postgres.NewStore(d.Pool, d.Clock.Now)
 	repos := store.Repos()
 
 	tokens := authn.NewJWT(authn.JWTConfig{
@@ -58,9 +57,7 @@ func New(d Deps) (*Server, error) {
 		return nil, fmt.Errorf("create auth service: %w", err)
 	}
 
-	orderCfg := app.OrderServiceConfig{
-		HoldTTL: d.Config.Orders.HoldTTL, Payments: d.Payments, MinHoldLeft: d.Config.Payment.MinHoldLeft,
-	}
+	orderCfg := app.OrderServiceConfig{HoldTTL: d.Config.Orders.HoldTTL, Saga: SagaConfig(d.Config.Saga)}
 	switch d.Config.Orders.HoldStrategy {
 	case app.StrategyConditional:
 		orderCfg.Holder = app.ConditionalHolder{}
@@ -103,4 +100,9 @@ func New(d Deps) (*Server, error) {
 		DocsEnabled: d.Config.DocsEnabled,
 	})
 	return &Server{Handler: handler, Readiness: readiness, Orders: orders, Expirer: app.NewOrderExpirer(store, d.Clock)}, nil
+}
+
+// SagaConfig converts the saga configuration.
+func SagaConfig(c config.Saga) app.SagaConfig {
+	return app.SagaConfig{StepTimeout: c.StepTimeout, MaxAttempts: c.MaxAttempts}
 }

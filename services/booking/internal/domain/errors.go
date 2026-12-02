@@ -20,9 +20,7 @@ const (
 	KindConflict
 	KindUnauthenticated
 	KindForbidden
-	KindUnprocessable   // well-formed but semantically unusable, e.g. idempotency key reused with another body
-	KindPaymentRequired // the payment was declined
-	KindUnavailable     // a dependency is unavailable; the request may be retried later
+	KindUnprocessable // well-formed but semantically unusable, e.g. idempotency key reused with another body
 )
 
 // Error is the single error type produced by the domain and application layers.
@@ -67,8 +65,6 @@ var (
 	ErrUnauthenticated = &Error{Kind: KindUnauthenticated}
 	ErrForbidden       = &Error{Kind: KindForbidden}
 	ErrUnprocessable   = &Error{Kind: KindUnprocessable}
-	ErrPaymentRequired = &Error{Kind: KindPaymentRequired}
-	ErrUnavailable     = &Error{Kind: KindUnavailable}
 )
 
 // NotFound reports that the named resource does not exist (or is not visible to the caller).
@@ -94,16 +90,6 @@ func Forbidden(msg string) error {
 // Unprocessable reports a request that is well-formed but cannot be processed as sent.
 func Unprocessable(msg string) error {
 	return &Error{Kind: KindUnprocessable, Message: msg}
-}
-
-// PaymentRequired reports that the payment for the request was declined.
-func PaymentRequired(msg string) error {
-	return &Error{Kind: KindPaymentRequired, Message: msg}
-}
-
-// Unavailable reports a temporary failure of a dependency; retrying later is safe.
-func Unavailable(msg string) error {
-	return &Error{Kind: KindUnavailable, Message: msg}
 }
 
 // Invalid reports a single invalid field.

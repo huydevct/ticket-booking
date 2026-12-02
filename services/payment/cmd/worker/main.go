@@ -1,5 +1,9 @@
-// Command worker runs the reconciliation job: it settles payments whose outcome was unknown,
-// compares our payments with the bank and checks the ledger, every RECONCILE_INTERVAL.
+// Command worker runs the background jobs of the payment service:
+//   - consume booking's commands (ChargeRequested, RefundRequested) — the payment side of the
+//     checkout saga; replicas share the partitions (consumer group)
+//   - relay the transactional outbox (payment events) to Kafka — one active relay (advisory lock)
+//   - reconcile with the bank every RECONCILE_INTERVAL: settle payments whose outcome was unknown,
+//     compare with the bank, check the ledger
 package main
 
 import (
@@ -12,12 +16,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
-
 	"github.com/huydevct/ticket-booking/pkg/clock"
+	"github.com/huydevct/ticket-booking/pkg/kafkax"
 	"github.com/huydevct/ticket-booking/pkg/logx"
+	"github.com/huydevct/ticket-booking/pkg/tracing"
 	"github.com/huydevct/ticket-booking/services/payment/internal/adapter/postgres"
-	"github.com/huydevct/ticket-booking/services/payment/internal/app"
 	"github.com/huydevct/ticket-booking/services/payment/internal/config"
 	"github.com/huydevct/ticket-booking/services/payment/internal/server"
 )
@@ -39,6 +42,8 @@ func run() error {
 	}
 	logger := logx.New(os.Stdout, cfg.LogLevel)
 	slog.SetDefault(logger)
+	shutdownTracing := tracing.Setup("payment-worker")
+	defer func() { _ = shutdownTracing(context.Background()) }()
 
 	connectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	pool, err := postgres.Connect(connectCtx, cfg.DB.URL, cfg.DB.MaxConns)
@@ -48,27 +53,31 @@ func run() error {
 	}
 	defer pool.Close()
 
-	reg := server.NewRegistry()
-	findings := prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "reconciliation_findings_total",
-		Help: "Findings of the reconciliation job, by kind.",
-	}, []string{"kind"})
-	runs := prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "reconciliation_runs_total",
-		Help: "Reconciliation runs, by result.",
-	}, []string{"result"})
-	reg.MustRegister(findings, runs)
+	producer, err := kafkax.NewProducer(server.KafkaConfig(cfg.Kafka))
+	if err != nil {
+		return err
+	}
+	defer producer.Close()
 
+	reg := server.NewRegistry()
 	bankClient, err := server.NewBank(cfg.Bank, reg, logger)
 	if err != nil {
 		return err
 	}
-	svc := server.NewService(pool, bankClient, clock.System{}, logger, time.Minute)
-	reconciler := app.NewReconciler(svc, app.ReconcilerConfig{
-		PendingGrace: cfg.PendingGrace, AbandonAfter: cfg.AbandonAfter, Window: cfg.Window, BatchSize: cfg.BatchSize,
-	}, logger)
+	worker, err := server.NewWorker(server.WorkerDeps{
+		Config: cfg, Pool: pool, Bank: bankClient, Producer: producer,
+		Clock: clock.System{}, Logger: logger, Registry: reg,
+	})
+	if err != nil {
+		return err
+	}
 
-	admin := &http.Server{Addr: cfg.AdminAddr, Handler: server.AdminHandler(reg, pool.Ping), ReadHeaderTimeout: 5 * time.Second}
+	admin := &http.Server{Addr: cfg.AdminAddr, Handler: server.AdminHandler(reg, func(ctx context.Context) error {
+		if err := pool.Ping(ctx); err != nil {
+			return err
+		}
+		return kafkax.Ping(ctx, producer)
+	}), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		if err := admin.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("admin server stopped", slog.Any("error", err))
@@ -80,35 +89,15 @@ func run() error {
 		_ = admin.Shutdown(shutdownCtx)
 	}()
 
-	logger.Info("payment-worker started", slog.Duration("interval", cfg.Interval), slog.String("admin", cfg.AdminAddr))
-	ticker := time.NewTicker(cfg.Interval)
-	defer ticker.Stop()
-	for {
-		// A run is not interrupted half-way by SIGTERM: each step is idempotent, but finishing the
-		// current one keeps the logs and metrics consistent.
-		runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Interval+time.Minute)
-		rep, err := reconciler.Run(runCtx)
-		cancel()
-		for kind, n := range rep.Counts {
-			findings.WithLabelValues(kind).Add(float64(n))
-		}
-		switch {
-		case err != nil:
-			runs.WithLabelValues("error").Inc()
-			logger.Error("reconciliation failed", slog.Any("error", err))
-		case rep.NeedsAttention():
-			runs.WithLabelValues("needs_attention").Inc()
-			logger.Error("reconciliation found problems", slog.Any("counts", rep.Counts))
-		default:
-			runs.WithLabelValues("ok").Inc()
-			logger.Info("reconciliation done", slog.Any("counts", rep.Counts))
-		}
-
-		select {
-		case <-ctx.Done():
-			logger.Info("payment-worker stopped")
-			return nil
-		case <-ticker.C:
-		}
+	ensureCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	if err := kafkax.EnsureTopics(ensureCtx, server.KafkaConfig(cfg.Kafka), server.Topics...); err != nil {
+		logger.Warn("could not create topics yet; the consumer and relay will retry", slog.Any("error", err))
 	}
+	cancel()
+
+	logger.Info("payment-worker started", slog.Duration("reconcile_interval", cfg.Interval),
+		slog.Any("brokers", cfg.Kafka.Brokers), slog.String("admin", cfg.AdminAddr))
+	worker.Run(ctx) // returns once every job has stopped (in-flight work finishes first)
+	logger.Info("payment-worker stopped")
+	return nil
 }

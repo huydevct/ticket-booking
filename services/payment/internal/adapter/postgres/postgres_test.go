@@ -44,7 +44,7 @@ func setup(t *testing.T) *postgres.Store {
 	if err := testDB.Reset(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	return postgres.NewStore(testDB.Pool)
+	return postgres.NewStore(testDB.Pool, time.Now)
 }
 
 var now = time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)

@@ -55,8 +55,28 @@ type CreateOrderItemsParams struct {
 	PriceAmount int64
 }
 
+const extendOrderHold = `-- name: ExtendOrderHold :execrows
+UPDATE seats
+SET held_until = $1
+WHERE order_id = $2 AND status = 'held'
+`
+
+type ExtendOrderHoldParams struct {
+	HeldUntil *time.Time
+	OrderID   *uuid.UUID
+}
+
+// The payment saga keeps the seats held while it runs (lazy reclaim respects held_until).
+func (q *Queries) ExtendOrderHold(ctx context.Context, arg ExtendOrderHoldParams) (int64, error) {
+	result, err := q.db.Exec(ctx, extendOrderHold, arg.HeldUntil, arg.OrderID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getOrder = `-- name: GetOrder :one
-SELECT id, user_id, event_id, status, total_amount, currency, expires_at, idempotency_key, request_hash, created_at, updated_at FROM orders WHERE id = $1
+SELECT id, user_id, event_id, status, total_amount, currency, expires_at, idempotency_key, request_hash, created_at, updated_at, failure_reason FROM orders WHERE id = $1
 `
 
 func (q *Queries) GetOrder(ctx context.Context, id uuid.UUID) (Order, error) {
@@ -74,12 +94,13 @@ func (q *Queries) GetOrder(ctx context.Context, id uuid.UUID) (Order, error) {
 		&i.RequestHash,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.FailureReason,
 	)
 	return i, err
 }
 
 const getOrderByIdempotencyKey = `-- name: GetOrderByIdempotencyKey :one
-SELECT id, user_id, event_id, status, total_amount, currency, expires_at, idempotency_key, request_hash, created_at, updated_at FROM orders WHERE user_id = $1 AND idempotency_key = $2
+SELECT id, user_id, event_id, status, total_amount, currency, expires_at, idempotency_key, request_hash, created_at, updated_at, failure_reason FROM orders WHERE user_id = $1 AND idempotency_key = $2
 `
 
 type GetOrderByIdempotencyKeyParams struct {
@@ -102,12 +123,13 @@ func (q *Queries) GetOrderByIdempotencyKey(ctx context.Context, arg GetOrderById
 		&i.RequestHash,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.FailureReason,
 	)
 	return i, err
 }
 
 const getOrderForUpdate = `-- name: GetOrderForUpdate :one
-SELECT id, user_id, event_id, status, total_amount, currency, expires_at, idempotency_key, request_hash, created_at, updated_at FROM orders WHERE id = $1 FOR UPDATE
+SELECT id, user_id, event_id, status, total_amount, currency, expires_at, idempotency_key, request_hash, created_at, updated_at, failure_reason FROM orders WHERE id = $1 FOR UPDATE
 `
 
 func (q *Queries) GetOrderForUpdate(ctx context.Context, id uuid.UUID) (Order, error) {
@@ -125,6 +147,7 @@ func (q *Queries) GetOrderForUpdate(ctx context.Context, id uuid.UUID) (Order, e
 		&i.RequestHash,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.FailureReason,
 	)
 	return i, err
 }
@@ -236,7 +259,7 @@ func (q *Queries) HoldSeatsConditional(ctx context.Context, arg HoldSeatsConditi
 }
 
 const listDueOrdersForUpdate = `-- name: ListDueOrdersForUpdate :many
-SELECT id, user_id, event_id, status, total_amount, currency, expires_at, idempotency_key, request_hash, created_at, updated_at FROM orders
+SELECT id, user_id, event_id, status, total_amount, currency, expires_at, idempotency_key, request_hash, created_at, updated_at, failure_reason FROM orders
 WHERE status = 'pending' AND expires_at <= $1
 ORDER BY expires_at
 LIMIT $2
@@ -270,6 +293,7 @@ func (q *Queries) ListDueOrdersForUpdate(ctx context.Context, arg ListDueOrdersF
 			&i.RequestHash,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.FailureReason,
 		); err != nil {
 			return nil, err
 		}
@@ -424,21 +448,26 @@ func (q *Queries) SellOrderSeats(ctx context.Context, orderID *uuid.UUID) (int64
 
 const updateOrder = `-- name: UpdateOrder :exec
 UPDATE orders
-SET status = $1, total_amount = $2, updated_at = $3
-WHERE id = $4
+SET status = $1, total_amount = $2, failure_reason = $3,
+    expires_at = $4, updated_at = $5
+WHERE id = $6
 `
 
 type UpdateOrderParams struct {
-	Status      string
-	TotalAmount int64
-	UpdatedAt   time.Time
-	ID          uuid.UUID
+	Status        string
+	TotalAmount   int64
+	FailureReason *string
+	ExpiresAt     time.Time
+	UpdatedAt     time.Time
+	ID            uuid.UUID
 }
 
 func (q *Queries) UpdateOrder(ctx context.Context, arg UpdateOrderParams) error {
 	_, err := q.db.Exec(ctx, updateOrder,
 		arg.Status,
 		arg.TotalAmount,
+		arg.FailureReason,
+		arg.ExpiresAt,
 		arg.UpdatedAt,
 		arg.ID,
 	)

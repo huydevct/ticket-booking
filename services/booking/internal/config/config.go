@@ -19,20 +19,51 @@ type Config struct {
 	Auth        Auth
 	Orders      Orders
 	Valkey      Valkey
-	Payment     Payment
+	Saga        Saga
 }
 
-// Payment configures the connection to the payment service.
-type Payment struct {
-	// Addr is the gRPC target, e.g. localhost:9090 or dns:///payment:9090 (Kubernetes headless service).
-	Addr string `env:"PAYMENT_ADDR,required,notEmpty"`
-	// Timeout bounds one call to the payment service; the deadline is propagated to it.
-	// Keep it below HTTP_WRITE_TIMEOUT so the client still gets an answer.
-	Timeout time.Duration `env:"PAYMENT_TIMEOUT" envDefault:"8s"`
-	// MinHoldLeft: confirm refuses to start a payment when the seat hold ends sooner than this.
-	MinHoldLeft time.Duration `env:"PAYMENT_MIN_HOLD_LEFT" envDefault:"30s"`
+// Saga configures the checkout saga (read by both the API, which starts it, and the worker).
+type Saga struct {
+	// StepTimeout: how long a step waits for payment's answer before the worker acts on it.
+	StepTimeout time.Duration `env:"SAGA_STEP_TIMEOUT" envDefault:"30s"`
+	// MaxAttempts: how many times the charge is requested before the saga compensates.
+	MaxAttempts int `env:"SAGA_MAX_ATTEMPTS" envDefault:"3"`
+}
+
+func (s Saga) validate() []error {
+	var errs []error
+	if s.StepTimeout <= 0 {
+		errs = append(errs, errors.New("SAGA_STEP_TIMEOUT must be positive"))
+	}
+	if s.MaxAttempts < 1 || s.MaxAttempts > 20 {
+		errs = append(errs, errors.New("SAGA_MAX_ATTEMPTS must be between 1 and 20"))
+	}
+	return errs
+}
+
+// Kafka configures the connection to Kafka (Redpanda).
+type Kafka struct {
+	Brokers []string `env:"KAFKA_BROKERS,required,notEmpty" envSeparator:","`
+	// Partitions is used when the worker creates missing topics.
+	Partitions int32 `env:"KAFKA_TOPIC_PARTITIONS" envDefault:"3"`
+	// ConsumerMaxAttempts: deliveries of a failing message (first + retries) before the DLQ.
+	ConsumerMaxAttempts int `env:"KAFKA_CONSUMER_MAX_ATTEMPTS" envDefault:"5"`
+	// ConsumerRetryDelay: how long a failed message waits in the retry topic.
+	ConsumerRetryDelay time.Duration `env:"KAFKA_CONSUMER_RETRY_DELAY" envDefault:"5s"`
+}
+
+// Outbox configures the outbox relay.
+type Outbox struct {
+	PollInterval time.Duration `env:"OUTBOX_POLL_INTERVAL" envDefault:"200ms"`
+	BatchSize    int           `env:"OUTBOX_BATCH_SIZE"    envDefault:"100"`
+}
+
+// PaymentQuery configures the (optional) gRPC connection the saga uses to ask payment about a
+// payment whose answer is late. Without it, a timed-out step simply re-sends its command.
+type PaymentQuery struct {
+	Addr string `env:"PAYMENT_ADDR"`
 	// InternalAuthSecret signs the service token sent to the payment service (shared with it).
-	InternalAuthSecret string `env:"INTERNAL_AUTH_SECRET,required,notEmpty,unset"`
+	InternalAuthSecret string `env:"INTERNAL_AUTH_SECRET,unset"`
 }
 
 // Orders configures seat holds.
@@ -53,9 +84,14 @@ type Valkey struct {
 // Worker is the configuration of the background worker (cmd/worker).
 type Worker struct {
 	LogLevel  slog.Level    `env:"LOG_LEVEL"         envDefault:"info"`
+	AdminAddr string        `env:"WORKER_ADMIN_ADDR" envDefault:":9093"` // /metrics, /healthz, /readyz
 	Interval  time.Duration `env:"WORKER_INTERVAL"   envDefault:"5s"`
 	BatchSize int           `env:"WORKER_BATCH_SIZE" envDefault:"100"`
 	DB        DB
+	Saga      Saga
+	Kafka     Kafka
+	Outbox    Outbox
+	Payment   PaymentQuery
 }
 
 // LoadWorker reads and validates the worker configuration.
@@ -73,6 +109,16 @@ func LoadWorker() (Worker, error) {
 	}
 	if cfg.DB.MaxConns < 1 {
 		errs = append(errs, errors.New("DATABASE_MAX_CONNS must be at least 1"))
+	}
+	errs = append(errs, cfg.Saga.validate()...)
+	if cfg.Kafka.Partitions < 1 || cfg.Kafka.ConsumerMaxAttempts < 1 || cfg.Kafka.ConsumerRetryDelay <= 0 {
+		errs = append(errs, errors.New("KAFKA_TOPIC_PARTITIONS and KAFKA_CONSUMER_MAX_ATTEMPTS must be >= 1, KAFKA_CONSUMER_RETRY_DELAY positive"))
+	}
+	if cfg.Outbox.PollInterval <= 0 || cfg.Outbox.BatchSize < 1 || cfg.Outbox.BatchSize > 10_000 {
+		errs = append(errs, errors.New("OUTBOX_POLL_INTERVAL must be positive and OUTBOX_BATCH_SIZE between 1 and 10000"))
+	}
+	if cfg.Payment.Addr != "" && len(cfg.Payment.InternalAuthSecret) < MinJWTSecretLength {
+		errs = append(errs, fmt.Errorf("PAYMENT_ADDR needs INTERNAL_AUTH_SECRET of at least %d bytes", MinJWTSecretLength))
 	}
 	if err := errors.Join(errs...); err != nil {
 		return Worker{}, fmt.Errorf("invalid configuration: %w", err)
@@ -150,17 +196,6 @@ func (c Config) validate() error {
 	if c.Orders.HoldTTL <= 0 || c.Orders.SeatLockTTL <= 0 {
 		errs = append(errs, errors.New("ORDER_HOLD_TTL and SEAT_LOCK_TTL must be positive"))
 	}
-	if len(c.Payment.InternalAuthSecret) < MinJWTSecretLength {
-		errs = append(errs, fmt.Errorf("INTERNAL_AUTH_SECRET must be at least %d bytes", MinJWTSecretLength))
-	}
-	if c.Payment.Timeout <= 0 || c.Payment.MinHoldLeft < 0 {
-		errs = append(errs, errors.New("PAYMENT_TIMEOUT must be positive and PAYMENT_MIN_HOLD_LEFT not negative"))
-	}
-	if c.Payment.Timeout >= c.HTTP.WriteTimeout {
-		errs = append(errs, errors.New("PAYMENT_TIMEOUT must be shorter than HTTP_WRITE_TIMEOUT"))
-	}
-	if c.Payment.MinHoldLeft >= c.Orders.HoldTTL {
-		errs = append(errs, errors.New("PAYMENT_MIN_HOLD_LEFT must be shorter than ORDER_HOLD_TTL"))
-	}
+	errs = append(errs, c.Saga.validate()...)
 	return errors.Join(errs...)
 }

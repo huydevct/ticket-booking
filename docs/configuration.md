@@ -60,21 +60,31 @@ Override on the command line: `make migrate-up SERVICE=payment DB_URL=postgres:/
 | `ORDER_HOLD_TTL` | `10m` | | How long placed orders hold their seats |
 | `VALKEY_URL` | — | for `redis` | `redis://host:port/db`. When set, the API connects at start-up and `/readyz` also pings Valkey. Removed from the environment after reading |
 | `SEAT_LOCK_TTL` | `5s` | | Lifetime of a Valkey seat lock (`redis` strategy); only bounds how long a crashed client blocks seats |
-| `PAYMENT_ADDR` | — | ✅ | gRPC address of the payment service, e.g. `localhost:9090` or `dns:///payment:9090`. The connection is lazy: booking starts even when payment is down |
-| `PAYMENT_TIMEOUT` | `8s` | | Deadline of one `Charge`/`Refund` call, propagated to payment and the bank; must be shorter than `HTTP_WRITE_TIMEOUT` |
-| `PAYMENT_MIN_HOLD_LEFT` | `30s` | | Confirm refuses to start a payment when the hold ends sooner; must be shorter than `ORDER_HOLD_TTL` |
-| `INTERNAL_AUTH_SECRET` | — | ✅ | HMAC key for service tokens, **≥ 32 bytes**, same value as in the payment service. Removed from the environment after reading |
+| `SAGA_STEP_TIMEOUT` | `30s` | | How long a checkout saga step waits for payment before acting (ask payment, re-send, compensate). Also used by the worker |
+| `SAGA_MAX_ATTEMPTS` | `3` | | Charge attempts before the saga gives up (1–20). Confirm extends the hold to `SAGA_STEP_TIMEOUT × (SAGA_MAX_ATTEMPTS + 1)`. Must match the worker |
+
+The API no longer talks to the payment service: confirm writes a command to the outbox and the worker does the rest.
 
 ### booking worker (`cmd/worker`)
 
-Reads the same `services/booking/.env` with `make run-worker`.
+Reads the same `services/booking/.env` with `make run-worker`. Jobs: expire holds, outbox relay, saga consumer, saga timeouts.
 
 | Variable | Default | Required | Description |
 |---|---|---|---|
 | `DATABASE_URL` | — | ✅ | Same database as the API |
 | `DATABASE_MAX_CONNS` | `10` | | Pool size |
-| `WORKER_INTERVAL` | `5s` | | Time between expiry rounds |
-| `WORKER_BATCH_SIZE` | `100` | | Orders expired per transaction (1–10000) |
+| `WORKER_INTERVAL` | `5s` | | Time between expiry rounds (saga timeouts are checked every `min(WORKER_INTERVAL, SAGA_STEP_TIMEOUT/5)`) |
+| `WORKER_BATCH_SIZE` | `100` | | Orders expired / sagas handled per round (1–10000) |
+| `WORKER_ADMIN_ADDR` | `:9093` | | HTTP `/metrics`, `/healthz`, `/readyz` (database + Kafka reachable) |
+| `SAGA_STEP_TIMEOUT`, `SAGA_MAX_ATTEMPTS` | `30s`, `3` | | As for the API — keep them equal |
+| `KAFKA_BROKERS` | — | ✅ | Comma-separated seed brokers, e.g. `localhost:19092` |
+| `KAFKA_TOPIC_PARTITIONS` | `3` | | Partitions of topics the worker creates at start-up (`payment.commands`, `payment.events`, retry/DLQ topics) |
+| `KAFKA_CONSUMER_MAX_ATTEMPTS` | `5` | | Deliveries of a failing message (first + retries) before the dead-letter topic |
+| `KAFKA_CONSUMER_RETRY_DELAY` | `5s` | | How long a failed message waits in the retry topic |
+| `OUTBOX_POLL_INTERVAL` | `200ms` | | How often the relay looks for new outbox rows (when idle) |
+| `OUTBOX_BATCH_SIZE` | `100` | | Rows published per relay transaction (1–10000) |
+| `PAYMENT_ADDR` | — | | Optional gRPC address of payment (`localhost:9090`). When set, a timed-out saga step first asks `GetPayment` instead of blindly re-sending |
+| `INTERNAL_AUTH_SECRET` | — | with `PAYMENT_ADDR` | HMAC key for service tokens, **≥ 32 bytes**, same value as in the payment service. Removed from the environment after reading |
 | `LOG_LEVEL` | `info` | | |
 
 ### payment API (`cmd/api`)
@@ -104,11 +114,15 @@ Reads the same `services/booking/.env` with `make run-worker`.
 
 ### payment worker (`cmd/worker`)
 
-Same `.env`, `make run-worker SERVICE=payment`. Uses `DATABASE_*`, `BANK_*` and `LOG_LEVEL` as above, plus:
+Same `.env`, `make run-worker SERVICE=payment`. Jobs: commands consumer, outbox relay, reconciliation.
+Uses `DATABASE_*`, `BANK_*`, `PAYMENT_MAX_CALL_DURATION` and `LOG_LEVEL` as above, plus:
 
 | Variable | Default | Description |
 |---|---|---|
-| `WORKER_ADMIN_ADDR` | `:9092` | HTTP `/metrics`, `/healthz`, `/readyz` |
+| `WORKER_ADMIN_ADDR` | `:9092` | HTTP `/metrics`, `/healthz`, `/readyz` (database + Kafka reachable) |
+| `KAFKA_BROKERS` | — (required) | Comma-separated seed brokers |
+| `KAFKA_TOPIC_PARTITIONS`, `KAFKA_CONSUMER_MAX_ATTEMPTS`, `KAFKA_CONSUMER_RETRY_DELAY` | `3`, `5`, `5s` | As for the booking worker |
+| `OUTBOX_POLL_INTERVAL`, `OUTBOX_BATCH_SIZE` | `200ms`, `100` | As for the booking worker |
 | `RECONCILE_INTERVAL` | `30s` | Time between reconciliation runs |
 | `RECONCILE_PENDING_GRACE` | `30s` | A pending payment untouched this long is looked up at the bank |
 | `RECONCILE_ABANDON_AFTER` | `1h` | A pending payment the bank does not know after this long becomes `failed/abandoned` |
@@ -136,6 +150,7 @@ Same `.env`, `make run-mockbank`. Faults can also be changed at runtime with `PU
 | 9090 | payment gRPC |
 | 9091 | payment API admin (`/metrics`, `/healthz`, `/readyz`) |
 | 9092 | payment worker admin |
+| 9093 | booking worker admin |
 | 9200 | mock bank |
 | 5432, 16379, 19092, 8080 | Postgres, Valkey, Redpanda, Redpanda Console |
 
@@ -144,4 +159,10 @@ Durations use Go syntax: `300ms`, `15s`, `10m`, `720h`.
 ## Load test
 
 `loadtest/run.sh` (used by `make loadtest`) reads `USERS` (default 5000), `SEATS` (100), `DB_CONNS` (20) and `K6_IMAGE` (`grafana/k6:1.8.3`).
-The load test only places orders; it starts booking with a dummy `PAYMENT_ADDR`, which is never called.
+The load test only places orders, so it needs neither the worker, Kafka nor the payment service.
+
+## Chaos test
+
+`make chaos-saga` ([development.md › Chaos test](development.md#chaos-test-checkout-saga)) runs every binary with its own settings
+(short saga timeouts, fast reconciliation) against dedicated databases `booking_chaos` / `payment_chaos` and booking's API on port **18000**.
+Flags (pass with `ARGS="..."`): `-orders` (per wave, 15), `-down` (outage length), `-step-timeout` (5s), `-settle-timeout` (3m).

@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/huydevct/ticket-booking/pkg/logx"
+	"github.com/huydevct/ticket-booking/pkg/tracing"
 	"github.com/huydevct/ticket-booking/services/booking/internal/app"
 	"github.com/huydevct/ticket-booking/services/booking/internal/domain"
 )
@@ -54,6 +56,23 @@ func requestID(next http.Handler) http.Handler {
 		}
 		w.Header().Set("X-Request-ID", id)
 		next.ServeHTTP(w, r.WithContext(logx.WithRequestID(r.Context(), id)))
+	})
+}
+
+// traceRequests starts a server span per request, continuing the caller's trace when the request
+// carries a W3C traceparent header. The trace ID is echoed in X-Trace-ID and follows the request
+// into the outbox, Kafka and the payment service.
+func traceRequests(next http.Handler) http.Handler {
+	tracer := tracing.Tracer("booking/httpapi")
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := tracing.ExtractHTTP(r.Context(), r.Header)
+		ctx, span := tracer.Start(ctx, r.Method, trace.WithSpanKind(trace.SpanKindServer),
+			trace.WithAttributes(tracing.String("http.request.method", r.Method), tracing.String("url.path", r.URL.Path)))
+		defer span.End()
+		if id, _ := tracing.IDs(ctx); id != "" {
+			w.Header().Set("X-Trace-ID", id)
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 

@@ -92,7 +92,25 @@ func Load() (Config, error) {
 	return cfg, nil
 }
 
-// Worker is the configuration of the reconciliation worker (cmd/worker).
+// Kafka configures the Kafka client of the worker.
+type Kafka struct {
+	Brokers []string `env:"KAFKA_BROKERS,required,notEmpty" envSeparator:","`
+	// Partitions is used when the worker creates missing topics.
+	Partitions int32 `env:"KAFKA_TOPIC_PARTITIONS" envDefault:"3"`
+	// ConsumerMaxAttempts: deliveries of a failing command (first + retries) before the DLQ.
+	ConsumerMaxAttempts int `env:"KAFKA_CONSUMER_MAX_ATTEMPTS" envDefault:"5"`
+	// ConsumerRetryDelay: how long a failed command waits in the retry topic.
+	ConsumerRetryDelay time.Duration `env:"KAFKA_CONSUMER_RETRY_DELAY" envDefault:"5s"`
+}
+
+// Outbox configures the outbox relay.
+type Outbox struct {
+	PollInterval time.Duration `env:"OUTBOX_POLL_INTERVAL" envDefault:"200ms"`
+	BatchSize    int           `env:"OUTBOX_BATCH_SIZE"    envDefault:"100"`
+}
+
+// Worker is the configuration of the worker (cmd/worker): reconciliation, outbox relay and the
+// consumer of booking's commands.
 type Worker struct {
 	LogLevel     slog.Level    `env:"LOG_LEVEL"                 envDefault:"info"`
 	AdminAddr    string        `env:"WORKER_ADMIN_ADDR"         envDefault:":9092"`
@@ -101,8 +119,12 @@ type Worker struct {
 	AbandonAfter time.Duration `env:"RECONCILE_ABANDON_AFTER"   envDefault:"1h"`
 	Window       time.Duration `env:"RECONCILE_WINDOW"          envDefault:"24h"`
 	BatchSize    int           `env:"RECONCILE_BATCH_SIZE"      envDefault:"100"`
-	DB           DB
-	Bank         Bank
+	// MaxCallDuration caps one command's bank call (like PAYMENT_MAX_CALL_DURATION of the API).
+	MaxCallDuration time.Duration `env:"PAYMENT_MAX_CALL_DURATION" envDefault:"10s"`
+	DB              DB
+	Bank            Bank
+	Kafka           Kafka
+	Outbox          Outbox
 }
 
 // LoadWorker reads and validates the worker configuration.
@@ -125,6 +147,15 @@ func LoadWorker() (Worker, error) {
 		errs = append(errs, errors.New("DATABASE_MAX_CONNS must be at least 1"))
 	}
 	errs = append(errs, cfg.Bank.validate()...)
+	if cfg.MaxCallDuration <= 0 {
+		errs = append(errs, errors.New("PAYMENT_MAX_CALL_DURATION must be positive"))
+	}
+	if cfg.Kafka.Partitions < 1 || cfg.Kafka.ConsumerMaxAttempts < 1 || cfg.Kafka.ConsumerRetryDelay <= 0 {
+		errs = append(errs, errors.New("KAFKA_TOPIC_PARTITIONS and KAFKA_CONSUMER_MAX_ATTEMPTS must be >= 1, KAFKA_CONSUMER_RETRY_DELAY positive"))
+	}
+	if cfg.Outbox.PollInterval <= 0 || cfg.Outbox.BatchSize < 1 || cfg.Outbox.BatchSize > 10_000 {
+		errs = append(errs, errors.New("OUTBOX_POLL_INTERVAL must be positive and OUTBOX_BATCH_SIZE between 1 and 10000"))
+	}
 	if err := errors.Join(errs...); err != nil {
 		return Worker{}, fmt.Errorf("invalid configuration: %w", err)
 	}

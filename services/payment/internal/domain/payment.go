@@ -25,8 +25,15 @@ const (
 	PaymentRefunded  PaymentStatus = "refunded"
 )
 
-// FailureAbandoned is the failure reason of a payment that never reached the bank.
-const FailureAbandoned = "abandoned"
+// Failure reasons set by the payment service itself (bank decline codes are the others).
+const (
+	// FailureAbandoned: a payment that never reached the bank, given up by reconciliation.
+	FailureAbandoned = "abandoned"
+	// FailureCancelled: the order was cancelled before it was ever charged (the checkout saga asked
+	// for a refund of a charge we never received). The payment is a tombstone: a charge request
+	// arriving later for the same order finds it and is not executed.
+	FailureCancelled = "cancelled"
+)
 
 // Payment is the charge of one order. Its ID is the idempotency key sent to the bank.
 type Payment struct {

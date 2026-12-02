@@ -51,7 +51,7 @@ func NewBank(cfg config.Bank, reg prometheus.Registerer, logger *slog.Logger) (*
 
 // NewService builds the payment use cases on a pool and a bank.
 func NewService(pool *pgxpool.Pool, b app.Bank, clk app.Clock, logger *slog.Logger, maxCall time.Duration) *app.Service {
-	store := postgres.NewStore(pool)
+	store := postgres.NewStore(pool, clk.Now)
 	return app.NewService(store.Repos(), store, b, clk, logger, app.ServiceConfig{MaxCallDuration: maxCall})
 }
 

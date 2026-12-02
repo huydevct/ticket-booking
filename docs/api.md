@@ -34,7 +34,7 @@ The spec is the source of truth. End-to-end tests validate every real response a
 | GET | `/v1/events/{id}/seats` | optional | Seat map (expired holds are shown as `available`) |
 | POST | `/v1/orders` | user | Place an order: hold seats for 10 minutes (`Idempotency-Key` required) |
 | GET | `/v1/orders/{id}` | owner/admin | Get an order |
-| POST | `/v1/orders/{id}/confirm` | owner/admin | Pay for a pending order through the payment service |
+| POST | `/v1/orders/{id}/confirm` | owner/admin | Start paying for a pending order (asynchronous: `202`, then poll the order) |
 | POST | `/v1/orders/{id}/cancel` | owner/admin | Cancel a pending order, releasing its seats |
 
 ## Authentication
@@ -75,10 +75,11 @@ Every error uses [RFC 9457 Problem Details](https://www.rfc-editor.org/rfc/rfc94
 | 403 | Authenticated but missing the admin role |
 | 404 | Resource does not exist **or is not visible to you** (e.g. a draft event for non-admins) |
 | 409 | Valid request that conflicts with current state (duplicate email, editing a published event, seat already taken, …) |
-| 402 | Payment declined by the bank (`detail` carries the reason, e.g. `insufficient_funds`) |
 | 422 | Well-formed but unusable — `Idempotency-Key` reused with a different request |
 | 500 | Unexpected error; details are only in the server log, look it up by `request_id` |
-| 503 | A dependency is unavailable — for confirm: the payment outcome is not known yet. `Retry-After` says when to try again |
+| 503 | `/readyz` only: not ready (database down or shutting down) |
+
+A declined or failed payment is not an HTTP error: confirm returns `202` and the order later becomes `failed` with a `failure_reason`.
 
 Request bodies are limited to 1 MiB and must be a single JSON object.
 
@@ -89,24 +90,29 @@ Buying is a two-step flow:
 1. **Place an order** — `POST /v1/orders` with `{"event_id": "...", "seat_ids": ["...", "..."]}` (1–10 seats of one published event).
    The seats are **held** for you until `expires_at` (10 minutes) and the order is `pending`. Either every seat is held or none:
    if any seat is taken you get `409` naming the unavailable seats, and nothing is held.
-2. **Confirm** — `POST /v1/orders/{id}/confirm` before `expires_at` (at least 30 s before). The order total is charged through the
-   payment service; on success the order becomes `confirmed` and its seats `sold`.
-   - `402` — declined; the order stays `pending`, so the buyer may retry until it expires.
-   - `503` + `Retry-After` — the bank did not give a clear answer. The order stays `pending`; **calling confirm again is safe**:
-     it reuses the same payment, so the buyer is never charged twice.
-   - `409` — the order expired or was cancelled while paying; the charge is refunded automatically.
-   - Confirming a `confirmed` order returns it again (`200`).
+2. **Confirm** — `POST /v1/orders/{id}/confirm` before `expires_at`. This starts the payment and returns **`202`** at once with the
+   order in status `confirming` (`Location` and `Retry-After` headers tell you what to poll and when). The seats stay held while
+   payment runs. Poll `GET /v1/orders/{id}` until the order is:
+   - `confirmed` — paid, seats `sold`;
+   - `failed` — not paid, seats released; `failure_reason` says why: `payment_declined:<bank reason>` (e.g. `payment_declined:insufficient_funds`),
+     `payment_timeout` (the payment service did not answer in time) or `seats_lost`. If money was taken, it is **refunded automatically**.
 
-   How payments work inside: [payments.md](payments.md).
+   Confirming again is safe: a `confirming` order returns `202` unchanged, a `confirmed` one `200`; the buyer is never charged twice.
+   `409` — the order is not pending (cancelled, expired, failed) or its hold has expired.
+
+   How payments work inside: [payments.md](payments.md#checkout-saga).
 
 Or **cancel** (`POST /v1/orders/{id}/cancel`) to release the seats immediately. A pending order that is not confirmed in time
 becomes `expired` and its seats return to sale.
 
 ```
-pending ──confirm──▶ confirmed
+pending ──confirm──▶ confirming ──paid──▶ confirmed
+   │                     └──declined / timeout / seats lost──▶ failed (refunded if charged)
    ├────cancel────▶ cancelled
    └────(expires)─▶ expired
 ```
+
+A `confirming` order cannot be cancelled and does not expire: payment decides its outcome.
 
 ### Idempotency
 

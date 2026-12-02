@@ -38,12 +38,7 @@ var kindStatus = map[domain.ErrorKind]int{
 	domain.KindUnauthenticated: http.StatusUnauthorized,
 	domain.KindForbidden:       http.StatusForbidden,
 	domain.KindUnprocessable:   http.StatusUnprocessableEntity,
-	domain.KindPaymentRequired: http.StatusPaymentRequired,
-	domain.KindUnavailable:     http.StatusServiceUnavailable,
 }
-
-// retryAfterSeconds is suggested to clients on 503 responses.
-const retryAfterSeconds = "2"
 
 // writeError maps err to a problem response. Domain errors expose their (client-safe) message;
 // anything else is logged and reported as a generic 500 so internals never leak.
@@ -68,11 +63,8 @@ func writeError(w http.ResponseWriter, r *http.Request, logger *slog.Logger, err
 	}
 	p.Title = http.StatusText(p.Status)
 
-	switch p.Status {
-	case http.StatusUnauthorized:
+	if p.Status == http.StatusUnauthorized {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="ticket-booking"`)
-	case http.StatusServiceUnavailable:
-		w.Header().Set("Retry-After", retryAfterSeconds)
 	}
 	writeJSONType(w, p.Status, "application/problem+json", p)
 }

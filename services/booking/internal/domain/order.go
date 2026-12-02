@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -10,17 +11,30 @@ import (
 
 // OrderStatus is the lifecycle state of an order.
 //
-//	pending ──confirm──▶ confirmed
+//	pending ──confirm──▶ confirming ──paid──────────▶ confirmed
+//	   │                     └──payment failed / ───▶ failed (seats released, money refunded if taken)
+//	   │                        timed out
 //	   ├────cancel────▶ cancelled
 //	   └────expire────▶ expired
+//
+// While confirming, the payment saga owns the order: it cannot be cancelled and does not expire.
 type OrderStatus string
 
 // Order statuses.
 const (
-	OrderPending   OrderStatus = "pending"
-	OrderConfirmed OrderStatus = "confirmed"
-	OrderCancelled OrderStatus = "cancelled"
-	OrderExpired   OrderStatus = "expired"
+	OrderPending    OrderStatus = "pending"
+	OrderConfirming OrderStatus = "confirming"
+	OrderConfirmed  OrderStatus = "confirmed"
+	OrderCancelled  OrderStatus = "cancelled"
+	OrderExpired    OrderStatus = "expired"
+	OrderFailed     OrderStatus = "failed"
+)
+
+// Reasons an order failed (Order.FailureReason).
+const (
+	FailurePaymentDeclined = "payment_declined" // suffixed with the bank's reason, e.g. payment_declined:insufficient_funds
+	FailurePaymentTimeout  = "payment_timeout"  // no answer from payment in time: compensated (released + refunded)
+	FailureSeatsLost       = "seats_lost"       // paid, but the seats were no longer held: compensated
 )
 
 // MaxSeatsPerOrder limits how many seats one order can contain.
@@ -35,13 +49,16 @@ type OrderItem struct {
 // Order is a user's purchase of one or more seats of a single event.
 // While pending, its seats are held for the user until ExpiresAt.
 type Order struct {
-	ID             uuid.UUID
-	UserID         uuid.UUID
-	EventID        uuid.UUID
-	Items          []OrderItem // sorted by SeatID
-	TotalAmount    int64
-	Currency       string
-	Status         OrderStatus
+	ID            uuid.UUID
+	UserID        uuid.UUID
+	EventID       uuid.UUID
+	Items         []OrderItem // sorted by SeatID
+	TotalAmount   int64
+	Currency      string
+	Status        OrderStatus
+	FailureReason string // set when failed
+	// ExpiresAt is the end of the seat hold. Starting the confirmation extends it so the seats stay
+	// held while the payment runs.
 	ExpiresAt      time.Time
 	IdempotencyKey string
 	RequestHash    []byte
@@ -141,15 +158,43 @@ func (o *Order) CanBeAccessedBy(userID uuid.UUID, admin bool) bool {
 	return admin || o.UserID == userID
 }
 
-// Confirm marks a pending, unexpired order as paid.
-func (o *Order) Confirm(now time.Time) error {
+// StartConfirmation hands a pending, unexpired order to the payment saga. The hold is extended to
+// holdUntil so the seats cannot be taken while the payment runs.
+func (o *Order) StartConfirmation(holdUntil, now time.Time) error {
 	if o.Status != OrderPending {
 		return Conflict(fmt.Sprintf("order is %s; only pending orders can be confirmed", o.Status))
 	}
 	if !now.Before(o.ExpiresAt) {
 		return Conflict("order has expired")
 	}
+	if holdUntil.After(o.ExpiresAt) {
+		o.ExpiresAt = holdUntil
+	}
+	o.Status = OrderConfirming
+	o.UpdatedAt = now
+	return nil
+}
+
+// CompleteConfirmation marks a confirming order as paid and confirmed.
+func (o *Order) CompleteConfirmation(now time.Time) error {
+	if o.Status != OrderConfirming {
+		return Conflict(fmt.Sprintf("order is %s; only confirming orders can be completed", o.Status))
+	}
 	o.Status = OrderConfirmed
+	o.UpdatedAt = now
+	return nil
+}
+
+// FailConfirmation marks a confirming order as failed for the given reason.
+func (o *Order) FailConfirmation(reason string, now time.Time) error {
+	if o.Status != OrderConfirming {
+		return Conflict(fmt.Sprintf("order is %s; only confirming orders can fail", o.Status))
+	}
+	if reason == "" {
+		return errors.New("fail confirmation: a reason is required")
+	}
+	o.Status = OrderFailed
+	o.FailureReason = reason
 	o.UpdatedAt = now
 	return nil
 }

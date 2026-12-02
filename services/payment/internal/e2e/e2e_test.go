@@ -23,6 +23,7 @@ import (
 	"github.com/huydevct/ticket-booking/pkg/clock"
 	"github.com/huydevct/ticket-booking/pkg/grpcx"
 	"github.com/huydevct/ticket-booking/pkg/svcauth"
+	"github.com/huydevct/ticket-booking/pkg/tracing"
 	"github.com/huydevct/ticket-booking/services/payment/internal/app"
 	"github.com/huydevct/ticket-booking/services/payment/internal/config"
 	"github.com/huydevct/ticket-booking/services/payment/internal/mockbank"
@@ -43,6 +44,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	tracing.Setup("payment-e2e") // W3C propagator: events carry the trace of their command
 	code := m.Run()
 	testDB.Close()
 	os.Exit(code)

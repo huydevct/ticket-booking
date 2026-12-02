@@ -129,18 +129,44 @@ func TestOrderTransitions(t *testing.T) {
 		wantErr    error
 		wantStatus domain.OrderStatus
 	}{
-		{"confirm before expiry", func(o *domain.Order) error { return o.Confirm(now.Add(time.Minute)) }, nil, domain.OrderConfirmed},
-		{"confirm after expiry", func(o *domain.Order) error { return o.Confirm(now.Add(holdTTL)) }, domain.ErrConflict, domain.OrderPending},
+		{"start confirmation before expiry", func(o *domain.Order) error {
+			return o.StartConfirmation(now.Add(time.Hour), now.Add(time.Minute))
+		}, nil, domain.OrderConfirming},
+		{"start confirmation after expiry", func(o *domain.Order) error {
+			return o.StartConfirmation(now.Add(time.Hour), now.Add(holdTTL))
+		}, domain.ErrConflict, domain.OrderPending},
+		{"complete a confirming order", func(o *domain.Order) error {
+			_ = o.StartConfirmation(now.Add(time.Hour), now)
+			return o.CompleteConfirmation(now)
+		}, nil, domain.OrderConfirmed},
+		{"cannot complete a pending order", func(o *domain.Order) error { return o.CompleteConfirmation(now) }, domain.ErrConflict, domain.OrderPending},
+		{"fail a confirming order", func(o *domain.Order) error {
+			_ = o.StartConfirmation(now.Add(time.Hour), now)
+			return o.FailConfirmation(domain.FailurePaymentTimeout, now)
+		}, nil, domain.OrderFailed},
+		{"cannot fail a confirmed order", func(o *domain.Order) error {
+			_ = o.StartConfirmation(now.Add(time.Hour), now)
+			_ = o.CompleteConfirmation(now)
+			return o.FailConfirmation(domain.FailurePaymentTimeout, now)
+		}, domain.ErrConflict, domain.OrderConfirmed},
+		{"cannot start confirming twice", func(o *domain.Order) error {
+			_ = o.StartConfirmation(now.Add(time.Hour), now)
+			return o.StartConfirmation(now.Add(time.Hour), now)
+		}, domain.ErrConflict, domain.OrderConfirming},
 		{"cancel pending", func(o *domain.Order) error { return o.Cancel(now) }, nil, domain.OrderCancelled},
+		{"cannot cancel while confirming", func(o *domain.Order) error {
+			_ = o.StartConfirmation(now.Add(time.Hour), now)
+			return o.Cancel(now)
+		}, domain.ErrConflict, domain.OrderConfirming},
 		{"expire too early", func(o *domain.Order) error { return o.Expire(now.Add(time.Minute)) }, domain.ErrConflict, domain.OrderPending},
 		{"expire after ttl", func(o *domain.Order) error { return o.Expire(now.Add(holdTTL)) }, nil, domain.OrderExpired},
-		{"cannot cancel confirmed", func(o *domain.Order) error {
-			_ = o.Confirm(now)
-			return o.Cancel(now)
-		}, domain.ErrConflict, domain.OrderConfirmed},
+		{"a confirming order does not expire", func(o *domain.Order) error {
+			_ = o.StartConfirmation(now.Add(time.Hour), now)
+			return o.Expire(now.Add(2 * time.Hour))
+		}, domain.ErrConflict, domain.OrderConfirming},
 		{"cannot confirm cancelled", func(o *domain.Order) error {
 			_ = o.Cancel(now)
-			return o.Confirm(now)
+			return o.StartConfirmation(now.Add(time.Hour), now)
 		}, domain.ErrConflict, domain.OrderCancelled},
 	}
 	for _, tt := range tests {
@@ -158,6 +184,22 @@ func TestOrderTransitions(t *testing.T) {
 				t.Errorf("status = %s, want %s", o.Status, tt.wantStatus)
 			}
 		})
+	}
+}
+
+func TestStartConfirmationExtendsTheHold(t *testing.T) {
+	t.Parallel()
+	e, seats := onSaleEvent(t)
+	o, err := domain.NewOrder(uuid.New(), uuid.New(), &e, ids(seats[0]), holdTTL, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	until := now.Add(holdTTL + time.Hour)
+	if err := o.StartConfirmation(until, now); err != nil || !o.ExpiresAt.Equal(until) {
+		t.Fatalf("expires_at = %v (%v), want %v", o.ExpiresAt, err, until)
+	}
+	if err := o.FailConfirmation("", now); err == nil {
+		t.Fatal("a failure needs a reason")
 	}
 }
 

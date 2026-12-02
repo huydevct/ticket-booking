@@ -24,6 +24,12 @@ type Event struct {
 	UpdatedAt   time.Time
 }
 
+type InboxMessage struct {
+	Consumer    string
+	MessageID   string
+	ProcessedAt time.Time
+}
+
 type Order struct {
 	ID             uuid.UUID
 	UserID         uuid.UUID
@@ -36,12 +42,36 @@ type Order struct {
 	RequestHash    []byte
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
+	FailureReason  *string
 }
 
 type OrderItem struct {
 	OrderID     uuid.UUID
 	SeatID      uuid.UUID
 	PriceAmount int64
+}
+
+type OrderSaga struct {
+	OrderID       uuid.UUID
+	State         string
+	Attempts      int32
+	DeadlineAt    time.Time
+	PaymentID     *string
+	FailureReason *string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+}
+
+type OutboxMessage struct {
+	ID          int64
+	MessageID   uuid.UUID
+	Topic       string
+	Key         string
+	Type        string
+	Payload     []byte
+	Headers     []byte
+	CreatedAt   time.Time
+	PublishedAt *time.Time
 }
 
 type RefreshToken struct {

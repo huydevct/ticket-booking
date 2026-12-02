@@ -180,15 +180,17 @@ type orderItemResponse struct {
 }
 
 type orderResponse struct {
-	ID          uuid.UUID           `json:"id"`
-	EventID     uuid.UUID           `json:"event_id"`
-	Status      string              `json:"status"`
-	Items       []orderItemResponse `json:"items"`
-	TotalAmount int64               `json:"total_amount"`
-	Currency    string              `json:"currency"`
-	ExpiresAt   time.Time           `json:"expires_at"`
-	CreatedAt   time.Time           `json:"created_at"`
-	UpdatedAt   time.Time           `json:"updated_at"`
+	ID      uuid.UUID `json:"id"`
+	EventID uuid.UUID `json:"event_id"`
+	Status  string    `json:"status"`
+	// FailureReason explains a failed order, e.g. payment_declined:insufficient_funds.
+	FailureReason string              `json:"failure_reason,omitempty"`
+	Items         []orderItemResponse `json:"items"`
+	TotalAmount   int64               `json:"total_amount"`
+	Currency      string              `json:"currency"`
+	ExpiresAt     time.Time           `json:"expires_at"`
+	CreatedAt     time.Time           `json:"created_at"`
+	UpdatedAt     time.Time           `json:"updated_at"`
 }
 
 func toOrderResponse(o domain.Order) orderResponse {
@@ -197,7 +199,7 @@ func toOrderResponse(o domain.Order) orderResponse {
 		items[i] = orderItemResponse{SeatID: it.SeatID, Price: it.PriceAmount}
 	}
 	return orderResponse{
-		ID: o.ID, EventID: o.EventID, Status: string(o.Status), Items: items, TotalAmount: o.TotalAmount,
+		ID: o.ID, EventID: o.EventID, Status: string(o.Status), FailureReason: o.FailureReason, Items: items, TotalAmount: o.TotalAmount,
 		Currency: o.Currency, ExpiresAt: utc(o.ExpiresAt), CreatedAt: utc(o.CreatedAt), UpdatedAt: utc(o.UpdatedAt),
 	}
 }

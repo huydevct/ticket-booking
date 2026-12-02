@@ -21,13 +21,14 @@ ticket-booking/
 │       ├── cmd/{api,worker,mockbank}/
 │       ├── internal/           # domain, app, adapters, resilience, mockbank, ...
 │       ├── migrations/, sqlc.yaml, .env.example
-├── proto/                      # Protobuf contracts (payment/v1/payment.proto)
+├── proto/                      # Protobuf contracts (payment/v1: payment.proto = gRPC, messages.proto = Kafka commands/events)
 ├── gen/go/                     # module: Go code generated from proto/ (committed, do not edit)
-├── pkg/                        # module: shared infrastructure (logx, clock, svcauth, grpcx)
+├── pkg/                        # module: shared infrastructure (logx, clock, svcauth, grpcx, tracing, kafkax, outbox, testkit)
 ├── buf.yaml, buf.gen.yaml      # buf lint/breaking rules, code generation
 ├── compose/postgres/initdb.d/  # SQL run on a fresh Postgres volume (creates the payment database)
 ├── docs/                       # documentation + ADRs
 ├── loadtest/                   # k6 seat contention test (seed, script, verification)
+│   └── sagachaos/              # module: chaos test of the checkout saga (make chaos-saga)
 ├── compose.yaml                # local infrastructure
 ├── Makefile                    # all dev commands
 ├── .golangci.yml               # lint/format configuration
@@ -47,7 +48,7 @@ Run `make` (or `make help`) for the full list.
 | | `ps`, `logs s=<svc>`, `psql [SERVICE=<svc>]` | Status, logs, open a psql shell on the service's database |
 | | `db-create SERVICE=<svc>` | Create the service's database if it does not exist (needed for `payment` on a volume created before Phase 3) |
 | Dev | `run SERVICE=<svc>` | Run a service's API with `services/<svc>/.env` |
-| | `run-worker SERVICE=<svc>` | Run the background worker with `services/<svc>/.env` (booking: expiry, payment: reconciliation) |
+| | `run-worker SERVICE=<svc>` | Run the background worker with `services/<svc>/.env` (booking: expiry, outbox relay, saga; payment: commands, outbox relay, reconciliation) |
 | | `run-mockbank` | Run the mock bank with `services/payment/.env` |
 | Proto | `proto` | `buf lint` + regenerate `gen/go` |
 | | `proto-breaking [against=<branch>]` | Fail on backwards-incompatible proto changes compared with `main` |
@@ -57,6 +58,7 @@ Run `make` (or `make help`) for the full list.
 | Quality | `fmt`, `lint`, `test`, `test-unit`, `cover`, `check` | Format, lint, all tests, unit tests only, coverage, lint + test |
 | Migrations | `migrate-create name=<x>`, `migrate-up`, `migrate-down`, `migrate-status` | Manage migrations (goose) |
 | Load test | `loadtest strategy=<s>`, `loadtest-all` | k6 seat contention test (**wipes the local DB**) |
+| Chaos | `chaos-saga [ARGS="…"]` | Kill payment in the middle of checkouts, restart it, verify both databases are consistent (own DBs, see below) |
 | Cleanup | `clean` | Remove `coverage/`, `dist/` |
 
 `build`, `tidy`, `fmt`, `lint`, `test`, `test-unit` and `cover` loop over **every module** in `go.work`.
@@ -95,8 +97,28 @@ Rules:
 - `make proto-breaking` needs the protos to exist on the branch it compares with: on the first commit that adds `proto/` it fails with
   "had no .proto files" — expected; it works from then on.
 
+Kafka messages use the same rules: their contract is `proto/payment/v1/messages.proto` and `make proto-breaking` checks it too.
+They travel as protobuf **JSON** with proto field names, so a renamed field is a breaking change even if its number stays.
+
 Services share infrastructure code through the `pkg` module (`pkg/grpcx` interceptors and metrics, `pkg/svcauth` service tokens,
-`pkg/logx`, `pkg/clock`). Business logic never goes into `pkg`.
+`pkg/logx`, `pkg/clock`, `pkg/tracing`, `pkg/kafkax`, `pkg/outbox`). Business logic never goes into `pkg`.
+
+## Messaging (Kafka)
+
+- Never produce to Kafka directly from a use case: write the message to the outbox **in the transaction of the state change**
+  (`Repositories.PaymentCommands` / `Events`, backed by `pkg/outbox.Writer`). The worker's relay publishes it ([ADR-0010](adr/0010-transactional-outbox.md)).
+- Key every message by the entity whose order matters (`order_id`).
+- Handlers must be idempotent: claim the message in the inbox (`outbox.Claim`) in the same transaction, or deduplicate by a business key.
+  Return `kafkax.Permanent(err)` for errors that retrying cannot fix (they go to the DLQ at once) ([ADR-0012](adr/0012-kafka-consumer-delivery.md)).
+- Ignore unknown message types; add fields instead of changing them.
+- Look at topics and consumer groups in Redpanda Console (http://localhost:8080) or with `rpk`:
+
+```bash
+docker compose exec redpanda rpk topic list
+docker compose exec redpanda rpk topic consume payment.commands -n 5 -f '%k %h{ce_type} %v\n'
+docker compose exec redpanda rpk group describe booking-checkout-saga      # lag per partition
+docker compose exec redpanda rpk topic consume payment.events.booking-checkout-saga.dlq   # dead letters (x-error header says why)
+```
 
 ## Repository security
 
@@ -151,14 +173,18 @@ A service with its own database: add `CREATE DATABASE <name>;` to `compose/postg
 | Integration | `internal/adapter/postgres` | Yes | Repositories against a real PostgreSQL (constraints, locking, pagination, rollback, fencing) |
 | Integration | `internal/adapter/valkey` | Yes | Seat lock scripts against a real Valkey (all-or-nothing, fencing tokens, stale unlock, 50 concurrent lockers) |
 | Integration | payment `internal/adapter/postgres` | Yes | Ledger constraints enforced by the database (unbalanced, single entry, currency mix, append-only), idempotent payment creation |
-| End-to-end + contract | booking `internal/e2e` | Yes | The whole app over HTTP; every response is validated against `api/openapi.yaml`. Includes concurrent seat contention for **all three hold strategies**, parallel expiry workers, and confirm against a fake payment gRPC server (declines, unavailability, pushback, deadlines, compensation) |
-| End-to-end | payment `internal/e2e` | Yes | Real gRPC server + mock bank: charge/replay/refund, bank timeout + reconciliation, deadline propagation, circuit breaker, service auth, ledger consistency under random failures |
+| Integration | `pkg/kafkax`, `pkg/outbox` | Yes | Consumer against a real Redpanda (order per key, retry topic, DLQ, redelivery after shutdown mid-batch, trace continuation); outbox relay and inbox against a real PostgreSQL (ordering, rollback, Kafka down, single active relay) |
+| End-to-end + contract | booking `internal/e2e` | Yes | The whole app over HTTP; every response is validated against `api/openapi.yaml`. Includes concurrent seat contention for **all three hold strategies**, parallel expiry workers, the checkout saga driven step by step (`saga_test.go`: success, decline, timeouts, compensation, late and duplicate events, seats lost) and the real worker against Redpanda (`pipeline_test.go`) |
+| End-to-end | payment `internal/e2e` | Yes | Real gRPC server + mock bank: charge/replay/refund, bank timeout + reconciliation, deadline propagation, circuit breaker, service auth, ledger consistency under random failures; saga commands (`commands_test.go`: re-sent commands, tombstones, deferred refunds, permanent errors, trace continuation) |
+| Chaos | `loadtest/sagachaos` | Yes | Every real binary, payment killed mid-saga (see below) |
 | Load | `loadtest/` | Yes | k6: thousands of simultaneous buyers; correctness verified with SQL afterwards (see below) |
 
 - Always run with `-race`. `make test-unit` (`-short`) skips the Docker-based packages.
 - Integration/e2e packages start **one** PostgreSQL (and, where needed, Valkey) container per package in `TestMain` (`internal/testutil/pgtest`, `internal/testutil/vktest`), apply the embedded migrations, and truncate tables / flush Valkey before each test.
 - Concurrency tests: start goroutines behind a closed channel so they fire together, never call `t.Fatal` from them, and run them repeatedly (`-count=10 -race`) before trusting them.
-- E2E tests use `clock.Manual` to move time forward (token expiry) and cheap argon2 parameters for speed.
+- E2E tests use `clock.Manual` to move time forward (token expiry, saga deadlines) and cheap argon2 parameters for speed.
+- Saga tests call `SagaService.HandlePaymentEvent` / `HandleTimeouts` directly (the worker's outbox rows are read from the table), so every
+  interleaving is deterministic; one pipeline test covers the Kafka plumbing end to end. booking's e2e package also starts Redpanda.
 - Prefer **table-driven tests** with `t.Run`; mark independent tests `t.Parallel()` (not when using `t.Setenv` or a shared database).
 - `make cover` uses `-coverpkg=./...`, so code exercised through e2e tests counts towards each package's coverage.
 
@@ -179,6 +205,28 @@ make loadtest-all                             # all three strategies
 5. runs `loadtest/verify.sql`: no seat in two active orders, every held seat matches its order, every order holds all its seats.
 
 Record notable results in the relevant ADR (see [ADR-0005](adr/0005-seat-hold-strategy.md)).
+
+## Chaos test (checkout saga)
+
+```bash
+make up && make tools          # Postgres + Redpanda, goose in ./bin
+make chaos-saga                # builds the binaries, runs two scenarios (~2 min)
+```
+
+`loadtest/sagachaos` (its own module) creates fresh databases `booking_chaos` and `payment_chaos` (your dev data is untouched), applies the
+migrations, seeds 30 seats and starts mockbank (~18% faults), payment API + worker and booking API (port 18000) + worker with short saga
+timeouts. Then:
+
+1. wave 1: 15 users register, place and confirm an order; **`kill -9` payment API and worker** one second later;
+2. wave 2: 15 more checkouts while payment is down; payment stays down for `-down`;
+3. payment restarts and works through the backlog;
+4. it waits until no saga is running, no payment is pending and no outbox row is unpublished, and checks across both databases:
+   `confirmed` ⇔ payment `succeeded`; `failed` ⇒ payment `failed`/`refunded`; sold seats ⇔ confirmed orders; no seat held by a finished order;
+   balanced ledger with a refund for every refunded payment.
+
+Scenario 1 (`-down 5s`) ends with every order confirmed (the saga re-sends the charge); scenario 2 (`-down 40s`, longer than the saga waits)
+ends with the late orders `failed/payment_timeout` and refunded. Process logs are in `loadtest/results/chaos-*.log`.
+Stop locally running workers first: they share Redpanda's consumer groups.
 
 ## Database migrations
 

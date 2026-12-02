@@ -235,6 +235,15 @@ loadtest: build-bin ## Seat contention test: make loadtest strategy=conditional|
 loadtest-all: build-bin ## Run the seat contention test for all three strategies
 	@for s in conditional pessimistic redis; do ./loadtest/run.sh $$s; done
 
+.PHONY: chaos-saga
+chaos-saga: ## Kill payment mid-checkout, restart it, verify consistency (uses its own booking_chaos + payment_chaos DBs)
+	$(MAKE) build-bin SERVICE=booking
+	$(MAKE) build-bin SERVICE=payment
+	@echo "==> scenario 1: short outage — the saga re-sends, orders get confirmed"
+	cd loadtest/sagachaos && go run . -root $(CURDIR) -down 5s $(ARGS)
+	@echo "==> scenario 2: long outage — the saga gives up: orders fail, charges are refunded"
+	cd loadtest/sagachaos && go run . -root $(CURDIR) -down 40s $(ARGS)
+
 .PHONY: run-worker
 run-worker: ## Run the background worker with services/<svc>/.env
 	@test -f $(SERVICE_ENV) || (echo "missing $(SERVICE_ENV) — run: cp $(SERVICE_ENV).example $(SERVICE_ENV)" && exit 1)

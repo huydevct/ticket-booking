@@ -14,7 +14,8 @@ SELECT * FROM orders WHERE user_id = $1 AND idempotency_key = $2;
 
 -- name: UpdateOrder :exec
 UPDATE orders
-SET status = @status, total_amount = @total_amount, updated_at = @updated_at
+SET status = @status, total_amount = @total_amount, failure_reason = @failure_reason,
+    expires_at = @expires_at, updated_at = @updated_at
 WHERE id = @id;
 
 -- name: ListDueOrdersForUpdate :many
@@ -78,4 +79,10 @@ WHERE order_id = @order_id AND status = 'held';
 -- name: ReleaseOrderSeats :execrows
 UPDATE seats
 SET status = 'available', order_id = NULL, held_until = NULL
+WHERE order_id = @order_id AND status = 'held';
+
+-- name: ExtendOrderHold :execrows
+-- The payment saga keeps the seats held while it runs (lazy reclaim respects held_until).
+UPDATE seats
+SET held_until = @held_until
 WHERE order_id = @order_id AND status = 'held';

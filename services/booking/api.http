@@ -105,8 +105,12 @@ Idempotency-Key: order-demo-1
 GET {{base}}/v1/orders/{{order.response.body.id}}
 Authorization: Bearer {{token}}
 
-### Confirm (simulated payment) — seats become sold
+### Confirm — starts the payment saga: 202, status "confirming" (needs both workers running)
 POST {{base}}/v1/orders/{{order.response.body.id}}/confirm
+Authorization: Bearer {{token}}
+
+### Poll the order until "confirmed" (seats sold) or "failed" (see failure_reason)
+GET {{base}}/v1/orders/{{order.response.body.id}}
 Authorization: Bearer {{token}}
 
 ### Cancel — seats become available again

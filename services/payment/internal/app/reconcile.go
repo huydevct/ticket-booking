@@ -125,7 +125,7 @@ func (r *Reconciler) resolvePending(ctx context.Context, rep *Report) error {
 			// The bank never processed it. Give up only when it is old enough that no attempt can be
 			// in flight; the conditional update loses to a concurrent attempt.
 			if !p.UpdatedAt.After(now.Add(-r.cfg.AbandonAfter)) {
-				ok, err := r.svc.repos.Payments.Abandon(ctx, p.ID, now.Add(-r.cfg.AbandonAfter), now)
+				ok, err := r.svc.abandon(ctx, p.ID, now.Add(-r.cfg.AbandonAfter), now)
 				if err != nil {
 					return err
 				}

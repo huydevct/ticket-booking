@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/huydevct/ticket-booking/pkg/outbox"
+	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/messaging"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/postgres/sqlcgen"
 	"github.com/huydevct/ticket-booking/services/booking/internal/app"
 	"github.com/huydevct/ticket-booking/services/booking/internal/domain"
@@ -35,19 +38,30 @@ func Connect(ctx context.Context, url string, maxConns int32) (*pgxpool.Pool, er
 
 // Store gives access to repositories bound to the pool or to a transaction.
 type Store struct {
-	pool *pgxpool.Pool
+	pool   *pgxpool.Pool
+	outbox outbox.Writer
 }
 
-// NewStore returns a Store backed by pool.
-func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
+// NewStore returns a Store backed by pool. Outbox messages are stamped with now.
+func NewStore(pool *pgxpool.Pool, now func() time.Time) *Store {
+	return &Store{pool: pool, outbox: outbox.Writer{Source: "booking", Now: now}}
+}
 
 // Repos returns repositories that run each query on the pool (no shared transaction).
-func (s *Store) Repos() app.Repositories { return newRepos(sqlcgen.New(s.pool)) }
+// PaymentCommands and Inbox fail here: they only make sense inside a transaction.
+func (s *Store) Repos() app.Repositories {
+	r := newRepos(sqlcgen.New(s.pool))
+	r.PaymentCommands, r.Inbox = noTx{}, noTx{}
+	return r
+}
 
 // Do implements app.UnitOfWork.
 func (s *Store) Do(ctx context.Context, fn func(ctx context.Context, repos app.Repositories) error) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		return fn(ctx, newRepos(sqlcgen.New(tx)))
+		r := newRepos(sqlcgen.New(tx))
+		r.PaymentCommands = messaging.NewCommandWriter(s.outbox, tx)
+		r.Inbox = inbox{db: tx, now: s.outbox.Now}
+		return fn(ctx, r)
 	})
 }
 
@@ -59,8 +73,18 @@ func newRepos(q *sqlcgen.Queries) app.Repositories {
 		Events:        eventRepo{q},
 		Seats:         seatRepo{q},
 		Orders:        orderRepo{q},
+		Sagas:         sagaRepo{q},
 	}
 }
+
+// noTx stands in for the transaction-only ports outside a transaction.
+type noTx struct{}
+
+var errNoTx = errors.New("outbox and inbox can only be used inside a transaction (UnitOfWork.Do)")
+
+func (noTx) RequestCharge(context.Context, domain.Order) error         { return errNoTx }
+func (noTx) RequestRefund(context.Context, domain.Order, string) error { return errNoTx }
+func (noTx) Claim(context.Context, string, string) (bool, error)       { return false, errNoTx }
 
 // PostgreSQL error codes, see https://www.postgresql.org/docs/current/errcodes-appendix.html
 const (

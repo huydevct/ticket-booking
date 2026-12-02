@@ -56,14 +56,22 @@ func TestLoadErrors(t *testing.T) {
 
 func TestLoadWorkerAndMockBank(t *testing.T) {
 	setRequired(t)
+	t.Setenv("KAFKA_BROKERS", "localhost:19092")
 	w, err := config.LoadWorker()
-	if err != nil || w.Interval != 30*time.Second || w.AbandonAfter != time.Hour {
+	if err != nil || w.Interval != 30*time.Second || w.AbandonAfter != time.Hour ||
+		len(w.Kafka.Brokers) != 1 || w.Kafka.ConsumerMaxAttempts != 5 || w.Outbox.BatchSize != 100 {
 		t.Fatalf("LoadWorker = %+v, %v", w, err)
 	}
 	setRequired(t)
 	t.Setenv("RECONCILE_ABANDON_AFTER", "1s")
 	if _, err := config.LoadWorker(); err == nil {
 		t.Fatal("abandon-after shorter than the grace period accepted")
+	}
+	setRequired(t)
+	t.Setenv("RECONCILE_ABANDON_AFTER", "1h")
+	t.Setenv("KAFKA_BROKERS", "")
+	if _, err := config.LoadWorker(); err == nil || !strings.Contains(err.Error(), "KAFKA_BROKERS") {
+		t.Fatalf("missing brokers: %v", err)
 	}
 
 	m, err := config.LoadMockBank()

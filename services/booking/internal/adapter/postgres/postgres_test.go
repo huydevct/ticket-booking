@@ -46,7 +46,7 @@ func newStore(t *testing.T) (*postgres.Store, app.Repositories) {
 	if err := testDB.Reset(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	s := postgres.NewStore(testDB.Pool)
+	s := postgres.NewStore(testDB.Pool, time.Now)
 	return s, s.Repos()
 }
 

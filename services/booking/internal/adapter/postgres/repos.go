@@ -6,6 +6,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/huydevct/ticket-booking/pkg/outbox"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/postgres/sqlcgen"
 	"github.com/huydevct/ticket-booking/services/booking/internal/app"
 	"github.com/huydevct/ticket-booking/services/booking/internal/domain"
@@ -276,6 +277,11 @@ func (r seatRepo) ReleaseOrderSeats(ctx context.Context, orderID uuid.UUID) (int
 	return int(n), mapErr(err, "seat")
 }
 
+func (r seatRepo) ExtendOrderHold(ctx context.Context, orderID uuid.UUID, until time.Time) (int, error) {
+	n, err := r.q.ExtendOrderHold(ctx, sqlcgen.ExtendOrderHoldParams{OrderID: &orderID, HeldUntil: &until})
+	return int(n), mapErr(err, "seat")
+}
+
 // ---- orders ----
 
 type orderRepo struct{ q *sqlcgen.Queries }
@@ -330,7 +336,8 @@ func (r orderRepo) withItems(ctx context.Context, row sqlcgen.Order, err error) 
 
 func (r orderRepo) Update(ctx context.Context, o domain.Order) error {
 	return mapErr(r.q.UpdateOrder(ctx, sqlcgen.UpdateOrderParams{
-		ID: o.ID, Status: string(o.Status), TotalAmount: o.TotalAmount, UpdatedAt: o.UpdatedAt,
+		ID: o.ID, Status: string(o.Status), TotalAmount: o.TotalAmount, FailureReason: optional(o.FailureReason),
+		ExpiresAt: o.ExpiresAt, UpdatedAt: o.UpdatedAt,
 	}), "order")
 }
 
@@ -351,7 +358,76 @@ func (r orderRepo) ListDueForUpdate(ctx context.Context, now time.Time, limit in
 func toOrder(r sqlcgen.Order) domain.Order {
 	return domain.Order{
 		ID: r.ID, UserID: r.UserID, EventID: r.EventID, Status: domain.OrderStatus(r.Status),
-		TotalAmount: r.TotalAmount, Currency: r.Currency, ExpiresAt: r.ExpiresAt,
+		TotalAmount: r.TotalAmount, Currency: r.Currency, ExpiresAt: r.ExpiresAt, FailureReason: deref(r.FailureReason),
 		IdempotencyKey: r.IdempotencyKey, RequestHash: r.RequestHash, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
 	}
+}
+
+// ---- sagas ----
+
+type sagaRepo struct{ q *sqlcgen.Queries }
+
+func (r sagaRepo) Create(ctx context.Context, s domain.Saga) error {
+	return mapErr(r.q.CreateSaga(ctx, sqlcgen.CreateSagaParams{
+		OrderID: s.OrderID, State: string(s.State), Attempts: int32(s.Attempts), //nolint:gosec // small counter
+		DeadlineAt: s.DeadlineAt, PaymentID: optional(s.PaymentID), FailureReason: optional(s.FailureReason),
+		CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt,
+	}), "saga")
+}
+
+func (r sagaRepo) Get(ctx context.Context, orderID uuid.UUID) (domain.Saga, error) {
+	row, err := r.q.GetSaga(ctx, orderID)
+	return toSaga(row), mapErr(err, "saga")
+}
+
+func (r sagaRepo) GetForUpdate(ctx context.Context, orderID uuid.UUID) (domain.Saga, error) {
+	row, err := r.q.GetSagaForUpdate(ctx, orderID)
+	return toSaga(row), mapErr(err, "saga")
+}
+
+func (r sagaRepo) Update(ctx context.Context, s domain.Saga) error {
+	return mapErr(r.q.UpdateSaga(ctx, sqlcgen.UpdateSagaParams{
+		OrderID: s.OrderID, State: string(s.State), Attempts: int32(s.Attempts), //nolint:gosec // small counter
+		DeadlineAt: s.DeadlineAt, PaymentID: optional(s.PaymentID), FailureReason: optional(s.FailureReason),
+		UpdatedAt: s.UpdatedAt,
+	}), "saga")
+}
+
+func (r sagaRepo) ListDue(ctx context.Context, now time.Time, limit int) ([]uuid.UUID, error) {
+	ids, err := r.q.ListDueSagas(ctx, sqlcgen.ListDueSagasParams{
+		Now: now, Lim: int32(limit), //nolint:gosec // batch size is a small configured value
+	})
+	return ids, mapErr(err, "saga")
+}
+
+func toSaga(r sqlcgen.OrderSaga) domain.Saga {
+	return domain.Saga{
+		OrderID: r.OrderID, State: domain.SagaState(r.State), Attempts: int(r.Attempts), DeadlineAt: r.DeadlineAt,
+		PaymentID: deref(r.PaymentID), FailureReason: deref(r.FailureReason), CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+	}
+}
+
+// ---- inbox ----
+
+type inbox struct {
+	db  outbox.DBTX
+	now func() time.Time
+}
+
+func (i inbox) Claim(ctx context.Context, consumer, messageID string) (bool, error) {
+	return outbox.Claim(ctx, i.db, consumer, messageID, i.now())
+}
+
+func optional(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
 }

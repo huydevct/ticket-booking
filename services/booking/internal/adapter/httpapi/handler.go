@@ -78,6 +78,7 @@ func New(o Options) http.Handler {
 	root = securityHeaders(root)
 	root = recoverer(o.Logger)(root)
 	root = accessLog(o.Logger)(root)
+	root = traceRequests(root)
 	root = requestID(root)
 	return root
 }
@@ -452,8 +453,25 @@ func (h *handler) getOrder(w http.ResponseWriter, r *http.Request) error {
 	return h.orderAction(w, r, h.Orders.GetOrder)
 }
 
+// confirmOrder answers 202 Accepted while the payment saga runs (status "confirming"; poll
+// GET /v1/orders/{id}) and 200 once the order is confirmed.
 func (h *handler) confirmOrder(w http.ResponseWriter, r *http.Request) error {
-	return h.orderAction(w, r, h.Orders.ConfirmOrder)
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	o, err := h.Orders.ConfirmOrder(r.Context(), principalFrom(r.Context()), id)
+	if err != nil {
+		return err
+	}
+	code := http.StatusOK
+	if o.Status == domain.OrderConfirming {
+		code = http.StatusAccepted
+		w.Header().Set("Location", "/v1/orders/"+o.ID.String())
+		w.Header().Set("Retry-After", "1")
+	}
+	writeJSON(w, code, toOrderResponse(o))
+	return nil
 }
 
 func (h *handler) cancelOrder(w http.ResponseWriter, r *http.Request) error {
