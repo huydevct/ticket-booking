@@ -20,6 +20,46 @@ type Config struct {
 	Orders      Orders
 	Valkey      Valkey
 	Saga        Saga
+	WaitingRoom WaitingRoom
+	RateLimit   RateLimit
+}
+
+// WaitingRoom configures the waiting rooms of flash-sale events (ADR-0014). Needs VALKEY_URL;
+// without it, joining a queue answers 503.
+type WaitingRoom struct {
+	// Batch users are admitted every Interval (default: 50 per second).
+	Batch    int           `env:"WAITING_ROOM_BATCH"    envDefault:"50"`
+	Interval time.Duration `env:"WAITING_ROOM_INTERVAL" envDefault:"1s"`
+	// AdmissionTTL: how long an admission token is valid (the client asks the queue for a fresh one).
+	AdmissionTTL time.Duration `env:"ADMISSION_TOKEN_TTL" envDefault:"10m"`
+}
+
+func (w WaitingRoom) validate() []error {
+	var errs []error
+	if w.Batch < 1 || w.Interval <= 0 {
+		errs = append(errs, errors.New("WAITING_ROOM_BATCH must be at least 1 and WAITING_ROOM_INTERVAL positive"))
+	}
+	if w.AdmissionTTL <= 0 {
+		errs = append(errs, errors.New("ADMISSION_TOKEN_TTL must be positive"))
+	}
+	return errs
+}
+
+// RateLimit configures the per-user token bucket on the buyer write endpoints (place order,
+// confirm, cancel, join queue). Needs VALKEY_URL; RATE_LIMIT_BURST=0 disables it.
+type RateLimit struct {
+	PerSecond float64 `env:"RATE_LIMIT_PER_SECOND" envDefault:"2"`
+	Burst     int     `env:"RATE_LIMIT_BURST"      envDefault:"10"`
+}
+
+// Enabled reports whether requests are rate limited.
+func (r RateLimit) Enabled() bool { return r.Burst > 0 }
+
+func (r RateLimit) validate() []error {
+	if r.Burst < 0 || (r.Burst > 0 && r.PerSecond <= 0) {
+		return []error{errors.New("RATE_LIMIT_BURST must be >= 0 and RATE_LIMIT_PER_SECOND positive")}
+	}
+	return nil
 }
 
 // Saga configures the checkout saga (read by both the API, which starts it, and the worker).
@@ -197,5 +237,7 @@ func (c Config) validate() error {
 		errs = append(errs, errors.New("ORDER_HOLD_TTL and SEAT_LOCK_TTL must be positive"))
 	}
 	errs = append(errs, c.Saga.validate()...)
+	errs = append(errs, c.WaitingRoom.validate()...)
+	errs = append(errs, c.RateLimit.validate()...)
 	return errors.Join(errs...)
 }

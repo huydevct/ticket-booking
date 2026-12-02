@@ -4,7 +4,9 @@ package httpapi
 import (
 	"context"
 	"log/slog"
+	"math"
 	"net/http"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -17,10 +19,13 @@ import (
 
 // Options configures the HTTP handler.
 type Options struct {
-	Auth        *app.AuthService
-	Catalog     *app.CatalogService
-	Orders      *app.OrderService
-	Verifier    TokenVerifier
+	Auth     *app.AuthService
+	Catalog  *app.CatalogService
+	Orders   *app.OrderService
+	Queue    *app.QueueService
+	Verifier TokenVerifier
+	// Limiter limits the write endpoints of a buyer per user (token bucket); nil disables it.
+	Limiter     app.RateLimiter
 	Readiness   *Readiness
 	Clock       app.Clock
 	Logger      *slog.Logger
@@ -66,11 +71,15 @@ func New(o Options) http.Handler {
 	mux.Handle("POST /v1/events/{id}/seats", h.api(h.addSeats))
 	mux.Handle("GET /v1/events/{id}/seats", h.api(h.listSeats))
 
-	// Orders (seat holds).
-	mux.Handle("POST /v1/orders", h.api(h.placeOrder))
+	// Waiting room of flash-sale events.
+	mux.Handle("POST /v1/events/{id}/queue", h.limited(h.api(h.joinQueue)))
+	mux.Handle("GET /v1/events/{id}/queue", h.api(h.queueStatus))
+
+	// Orders (seat holds). Writes are rate limited per user.
+	mux.Handle("POST /v1/orders", h.limited(h.api(h.placeOrder)))
 	mux.Handle("GET /v1/orders/{id}", h.api(h.getOrder))
-	mux.Handle("POST /v1/orders/{id}/confirm", h.api(h.confirmOrder))
-	mux.Handle("POST /v1/orders/{id}/cancel", h.api(h.cancelOrder))
+	mux.Handle("POST /v1/orders/{id}/confirm", h.limited(h.api(h.confirmOrder)))
+	mux.Handle("POST /v1/orders/{id}/cancel", h.limited(h.api(h.cancelOrder)))
 
 	// Outermost first: every request gets an ID, is logged, and panics are recovered.
 	var root http.Handler = mux
@@ -436,6 +445,7 @@ func (h *handler) placeOrder(w http.ResponseWriter, r *http.Request) error {
 		EventID:        req.EventID,
 		SeatIDs:        req.SeatIDs,
 		IdempotencyKey: r.Header.Get("Idempotency-Key"),
+		AdmissionToken: r.Header.Get("Admission-Token"),
 	})
 	if err != nil {
 		return err
@@ -490,5 +500,34 @@ func (h *handler) orderAction(w http.ResponseWriter, r *http.Request,
 		return err
 	}
 	writeJSON(w, http.StatusOK, toOrderResponse(o))
+	return nil
+}
+
+// ---- waiting room ----
+
+func (h *handler) joinQueue(w http.ResponseWriter, r *http.Request) error {
+	return h.queueAction(w, r, h.Queue.Join)
+}
+
+func (h *handler) queueStatus(w http.ResponseWriter, r *http.Request) error {
+	return h.queueAction(w, r, h.Queue.Status)
+}
+
+func (h *handler) queueAction(w http.ResponseWriter, r *http.Request,
+	fn func(ctx context.Context, p app.Principal, eventID uuid.UUID) (app.QueueStatus, error),
+) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	st, err := fn(r.Context(), principalFrom(r.Context()), id)
+	if err != nil {
+		return err
+	}
+	if !st.Place.Admitted {
+		// Tell the client when its place is worth asking about again.
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(st.Place.Wait.Seconds())))))
+	}
+	writeJSON(w, http.StatusOK, toQueueResponse(st))
 	return nil
 }

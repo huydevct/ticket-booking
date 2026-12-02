@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
+	bookingv1 "github.com/huydevct/ticket-booking/gen/go/booking/v1"
 	paymentv1 "github.com/huydevct/ticket-booking/gen/go/payment/v1"
 	"github.com/huydevct/ticket-booking/pkg/kafkax"
 	"github.com/huydevct/ticket-booking/pkg/outbox"
@@ -36,13 +37,14 @@ var (
 // TypeOf returns the message type written in the ce_type header: the full proto name.
 func TypeOf(m proto.Message) string { return string(m.ProtoReflect().Descriptor().FullName()) }
 
-// Encode turns a proto message into an outbox message keyed by orderID.
-func Encode(topic string, orderID uuid.UUID, m proto.Message) (outbox.Message, error) {
+// Encode turns a proto message into an outbox message with the given partition key
+// (order ID for payment messages, event ID for seat events).
+func Encode(topic string, key uuid.UUID, m proto.Message) (outbox.Message, error) {
 	payload, err := marshal.Marshal(m)
 	if err != nil {
 		return outbox.Message{}, fmt.Errorf("encode %s: %w", TypeOf(m), err)
 	}
-	return outbox.Message{Topic: topic, Key: orderID.String(), Type: TypeOf(m), Payload: payload}, nil
+	return outbox.Message{Topic: topic, Key: key.String(), Type: TypeOf(m), Payload: payload}, nil
 }
 
 // CommandWriter implements app.PaymentCommands by writing to the outbox in the given transaction.
@@ -129,4 +131,47 @@ func PaymentEventsHandler(saga *app.SagaService, logger *slog.Logger) kafkax.Han
 		}
 		return saga.HandlePaymentEvent(ctx, ev)
 	}
+}
+
+// ---- seat events (booking → realtime) ----
+
+// TopicSeatEvents carries booking.v1.SeatsChanged, keyed by event ID.
+const TopicSeatEvents = "booking.seat-events"
+
+// SeatEventWriter publishes seat status changes through the outbox of the given transaction.
+type SeatEventWriter struct {
+	writer outbox.Writer
+	db     outbox.DBTX
+}
+
+// NewSeatEventWriter binds a SeatEventWriter to db (the transaction that changed the seats).
+func NewSeatEventWriter(w outbox.Writer, db outbox.DBTX) SeatEventWriter {
+	return SeatEventWriter{writer: w, db: db}
+}
+
+// Publish writes one SeatsChanged message per event (a transaction normally touches one event).
+func (s SeatEventWriter) Publish(ctx context.Context, changes []domain.SeatState) error {
+	if len(changes) == 0 {
+		return nil
+	}
+	byEvent := map[uuid.UUID]*bookingv1.SeatsChanged{}
+	var order []uuid.UUID
+	for _, c := range changes {
+		m, ok := byEvent[c.EventID]
+		if !ok {
+			m = &bookingv1.SeatsChanged{EventId: c.EventID.String()}
+			byEvent[c.EventID] = m
+			order = append(order, c.EventID)
+		}
+		m.Seats = append(m.Seats, &bookingv1.SeatState{SeatId: c.SeatID.String(), Status: string(c.Status), Version: c.Version})
+	}
+	msgs := make([]outbox.Message, 0, len(order))
+	for _, eventID := range order {
+		msg, err := Encode(TopicSeatEvents, eventID, byEvent[eventID])
+		if err != nil {
+			return err
+		}
+		msgs = append(msgs, msg)
+	}
+	return s.writer.Enqueue(ctx, s.db, msgs...)
 }

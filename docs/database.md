@@ -61,6 +61,7 @@ erDiagram
         text currency "ISO 4217"
         text status "draft | published | cancelled"
         timestamptz published_at "nullable"
+        boolean waiting_room "flash sale"
         timestamptz created_at
         timestamptz updated_at
     }
@@ -75,6 +76,7 @@ erDiagram
         uuid order_id FK "nullable: holder/owner"
         timestamptz held_until "nullable: set while held"
         bigint fence_token "redis strategy"
+        bigint version "+1 per status change"
         timestamptz created_at
     }
     orders {
@@ -202,6 +204,7 @@ Token states:
 | `currency` | `text` | no | — | ISO 4217, upper-case; every seat price of the event uses it |
 | `status` | `text` | no | — | `draft` → `published` → `cancelled` |
 | `published_at` | `timestamptz` | yes | — | Set on publish |
+| `waiting_room` | `boolean` | no | `false` | Flash sale: buyers need an admission token from the waiting room to place an order ([realtime.md](realtime.md#flash-sales)). Editable while draft |
 | `created_at`, `updated_at` | `timestamptz` | no | — | |
 
 | Constraint / index | Definition | Purpose |
@@ -230,6 +233,7 @@ The seat inventory of an event. Created in bulk by `POST /v1/events/{id}/seats`.
 | `order_id` | `uuid` | yes | — | FK → `orders.id`: the order holding (`held`) or owning (`sold`) the seat. **One column on one row** — two orders can never own a seat at once |
 | `held_until` | `timestamptz` | yes | — | End of the hold; set only while `held`. A hold with `held_until <= now` may be taken over (lazy reclaim) |
 | `fence_token` | `bigint` | no | `0` | Highest fencing token that wrote the row (redis strategy, see ADR-0005) |
+| `version` | `bigint` | no | `0` | Incremented by every status change (hold, sell, release) and published with it; realtime clients apply an update only if its version is newer ([ADR-0013](adr/0013-realtime-seat-map.md)). `CHECK (version >= 0)`. Extending a hold does not change it |
 | `created_at` | `timestamptz` | no | — | |
 
 | Constraint / index | Definition | Purpose |
@@ -392,16 +396,16 @@ Every query the service runs. Names match the sqlc functions in `sqlcgen`.
 | `ListDueOrdersForUpdate` | `… WHERE status='pending' AND expires_at <= $now ORDER BY expires_at LIMIT n FOR UPDATE SKIP LOCKED` | rows, skip locked | worker |
 | `CreateOrderItems` | `COPY order_items FROM STDIN` | — | place order |
 | `ListOrderItems` | `SELECT * FROM order_items WHERE order_id = $1 ORDER BY seat_id` | — | every order read |
-| `HoldSeatsConditional` | `UPDATE seats SET status='held', … WHERE event_id AND id = ANY($ids) AND (available OR expired hold) RETURNING *` | rows | place order (conditional) |
+| `HoldSeatsConditional` | `UPDATE seats SET status='held', …, version=version+1 WHERE event_id AND id = ANY($ids) AND (available OR expired hold) RETURNING *` | rows | place order (conditional) |
 | `LockSeatsForUpdate` | `SELECT * FROM seats WHERE event_id AND id = ANY($ids) ORDER BY id FOR UPDATE` | rows | place order (pessimistic) |
 | `GetSeatsByIDs` | `SELECT * FROM seats WHERE event_id AND id = ANY($ids) ORDER BY id` | — | place order (redis) |
-| `MarkSeatsHeld` | `UPDATE seats SET status='held', …, fence_token = GREATEST(…) WHERE id = ANY($ids) AND ($fence = 0 OR fence_token < $fence) RETURNING id` | rows | place order (pessimistic, redis) |
+| `MarkSeatsHeld` | `UPDATE seats SET status='held', …, fence_token = GREATEST(…), version=version+1 WHERE id = ANY($ids) AND ($fence = 0 OR fence_token < $fence) RETURNING id, event_id, status, version` | rows | place order (pessimistic, redis) |
 | `ExtendOrderHold` | `UPDATE seats SET held_until=$until WHERE order_id=$1 AND status='held'` (row count must equal the items) | rows | confirm (saga start) |
-| `SellOrderSeats` | `UPDATE seats SET status='sold', held_until=NULL WHERE order_id=$1 AND status='held'` | rows | saga: payment succeeded |
-| `ReleaseOrderSeats` | `UPDATE seats SET status='available', order_id=NULL, held_until=NULL WHERE order_id=$1 AND status='held'` | rows | cancel, worker, saga: failed |
+| `SellOrderSeats` | `UPDATE seats SET status='sold', held_until=NULL, version=version+1 WHERE order_id=$1 AND status='held' RETURNING id, event_id, status, version` | rows | saga: payment succeeded |
+| `ReleaseOrderSeats` | `UPDATE seats SET status='available', order_id=NULL, held_until=NULL, version=version+1 WHERE order_id=$1 AND status='held' RETURNING id, event_id, status, version` | rows | cancel, worker, saga: failed |
 | `CreateSaga`, `GetSaga`, `GetSagaForUpdate`, `UpdateSaga` | `order_sagas` by `order_id` (`FOR UPDATE` after the order row) | row | confirm, saga steps |
 | `ListDueSagas` | `SELECT order_id … WHERE state IN ('awaiting_payment','compensating') AND deadline_at <= $now ORDER BY deadline_at LIMIT n` | — (each one is then locked and re-checked) | saga timeouts |
-| outbox `Enqueue` (`pkg/outbox`) | `INSERT INTO outbox_messages …` in the caller's transaction | — | confirm, saga steps |
+| outbox `Enqueue` (`pkg/outbox`) | `INSERT INTO outbox_messages …` in the caller's transaction | — | confirm, saga steps, every seat status change (`SeatsChanged`) |
 | relay batch (`pkg/outbox`) | `pg_try_advisory_xact_lock` · `SELECT … WHERE published_at IS NULL ORDER BY id LIMIT n` · `UPDATE … SET published_at` | advisory | worker |
 | inbox `Claim` (`pkg/outbox`) | `INSERT INTO inbox_messages … ON CONFLICT DO NOTHING` | unique index | saga consumer |
 
@@ -425,6 +429,10 @@ Everything else runs as single statements on the pool (autocommit).
 
 `COPY` is atomic: if one seat violates the unique constraint, **no** seat of that request is inserted.
 
+Seat status writes (`HoldSeatsConditional`, `MarkSeatsHeld`, `SellOrderSeats`, `ReleaseOrderSeats`) are **only allowed inside a
+transaction**: the seat repository publishes each change to the outbox, which must commit together with it. Outside `UnitOfWork.Do`
+they return an error.
+
 ## Migrations
 
 | Version | File | Creates |
@@ -433,6 +441,7 @@ Everything else runs as single statements on the pool (autocommit).
 | 2 | `00002_create_catalog.sql` | `venues`, `events`, `seats` |
 | 3 | `00003_create_orders.sql` | `orders`, `order_items`; adds `seats.order_id`, `held_until`, `fence_token` and the seat consistency checks |
 | 4 | `00004_create_saga_outbox.sql` | order statuses `confirming`/`failed` + `failure_reason`; `order_sagas`; `outbox_messages`, `inbox_messages` |
+| 5 | `00005_seat_versions_waiting_room.sql` | `seats.version` (realtime), `events.waiting_room` (flash sales) |
 
 Payment migrations: see [Payment database › Migrations](#migrations-payment).
 
@@ -627,4 +636,8 @@ WHERE t.payment_id = '<payment-id>' ORDER BY e.id;
 - Booking and payment are separate databases: "order confirmed" and "payment succeeded" are not one transaction. The checkout saga
   makes them converge (outbox + idempotent consumers + timeouts + refunds); in between, an order may be `confirming` for a while.
 - `inbox_messages` is never purged yet (a cleanup by `processed_at` is planned); finished `order_sagas` rows are kept as history.
+- The seat map shows an expired hold as `available` but keeps the hold's `version` until the hold is actually released (by the worker or
+  a new buyer, both of which publish the change). A live client therefore sees "held" until then — at most `WORKER_INTERVAL` late.
+- Waiting-room state and rate-limit buckets live only in Valkey (no persistence needed: losing them restarts a queue, which is
+  acceptable for a pet project; production would run Valkey with AOF/replicas).
 - Ledger balances are `SUM` over all entries; at large volume they will need periodic balance snapshots.

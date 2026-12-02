@@ -37,7 +37,17 @@ type Seat struct {
 	Status      SeatStatus
 	OrderID     *uuid.UUID // order holding or owning the seat; nil when available
 	HeldUntil   *time.Time // set while held
-	CreatedAt   time.Time
+	// Version increases on every status change; realtime clients use it to order updates.
+	Version   int64
+	CreatedAt time.Time
+}
+
+// SeatState is the status of a seat after a change, as published to the realtime service.
+type SeatState struct {
+	SeatID  uuid.UUID
+	EventID uuid.UUID
+	Status  SeatStatus
+	Version int64
 }
 
 // IsHoldable reports whether a new order may hold the seat at now: it is available,

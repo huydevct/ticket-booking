@@ -17,18 +17,24 @@ ticket-booking/
 │   │   ├── sqlc.yaml           # sqlc configuration
 │   │   ├── api.http            # manual requests (REST Client)
 │   │   └── .env.example        # service config template
-│   └── payment/                # payment service module
-│       ├── cmd/{api,worker,mockbank}/
-│       ├── internal/           # domain, app, adapters, resilience, mockbank, ...
-│       ├── migrations/, sqlc.yaml, .env.example
-├── proto/                      # Protobuf contracts (payment/v1: payment.proto = gRPC, messages.proto = Kafka commands/events)
+│   ├── payment/                # payment service module
+│   │   ├── cmd/{api,worker,mockbank}/
+│   │   ├── internal/           # domain, app, adapters, resilience, mockbank, ...
+│   │   ├── migrations/, sqlc.yaml, .env.example
+│   └── realtime/               # realtime service module (WebSocket seat map, no database)
+│       ├── cmd/api/
+│       ├── internal/           # feed (Kafka), hub (fan-out), ws (connections), server, e2e
+│       └── .env.example
+├── proto/                      # Protobuf contracts (payment/v1: payment.proto = gRPC, messages.proto = Kafka commands/events;
+│                               #   booking/v1/seat_events.proto = seat events for realtime)
 ├── gen/go/                     # module: Go code generated from proto/ (committed, do not edit)
 ├── pkg/                        # module: shared infrastructure (logx, clock, svcauth, grpcx, tracing, kafkax, outbox, testkit)
 ├── buf.yaml, buf.gen.yaml      # buf lint/breaking rules, code generation
 ├── compose/postgres/initdb.d/  # SQL run on a fresh Postgres volume (creates the payment database)
 ├── docs/                       # documentation + ADRs
 ├── loadtest/                   # k6 seat contention test (seed, script, verification)
-│   └── sagachaos/              # module: chaos test of the checkout saga (make chaos-saga)
+│   ├── sagachaos/              # module: chaos test of the checkout saga (make chaos-saga)
+│   └── wsfanout/               # module: memory per WebSocket + fan-out latency (make ws-fanout)
 ├── compose.yaml                # local infrastructure
 ├── Makefile                    # all dev commands
 ├── .golangci.yml               # lint/format configuration
@@ -47,7 +53,7 @@ Run `make` (or `make help`) for the full list.
 | Infrastructure | `up` / `down` / `nuke` | Start / stop / stop and delete data |
 | | `ps`, `logs s=<svc>`, `psql [SERVICE=<svc>]` | Status, logs, open a psql shell on the service's database |
 | | `db-create SERVICE=<svc>` | Create the service's database if it does not exist (needed for `payment` on a volume created before Phase 3) |
-| Dev | `run SERVICE=<svc>` | Run a service's API with `services/<svc>/.env` |
+| Dev | `run SERVICE=<svc>` | Run a service's API with `services/<svc>/.env` (`booking`, `payment`, `realtime`) |
 | | `run-worker SERVICE=<svc>` | Run the background worker with `services/<svc>/.env` (booking: expiry, outbox relay, saga; payment: commands, outbox relay, reconciliation) |
 | | `run-mockbank` | Run the mock bank with `services/payment/.env` |
 | Proto | `proto` | `buf lint` + regenerate `gen/go` |
@@ -59,6 +65,7 @@ Run `make` (or `make help`) for the full list.
 | Migrations | `migrate-create name=<x>`, `migrate-up`, `migrate-down`, `migrate-status` | Manage migrations (goose) |
 | Load test | `loadtest strategy=<s>`, `loadtest-all` | k6 seat contention test (**wipes the local DB**) |
 | Chaos | `chaos-saga [ARGS="…"]` | Kill payment in the middle of checkouts, restart it, verify both databases are consistent (own DBs, see below) |
+| Realtime | `ws-fanout [ARGS="-conns 10000"]` | Open N WebSocket connections to a real realtime binary: memory per connection, fan-out latency (see below) |
 | Cleanup | `clean` | Remove `coverage/`, `dist/` |
 
 `build`, `tidy`, `fmt`, `lint`, `test`, `test-unit` and `cover` loop over **every module** in `go.work`.
@@ -107,7 +114,9 @@ Services share infrastructure code through the `pkg` module (`pkg/grpcx` interce
 
 - Never produce to Kafka directly from a use case: write the message to the outbox **in the transaction of the state change**
   (`Repositories.PaymentCommands` / `Events`, backed by `pkg/outbox.Writer`). The worker's relay publishes it ([ADR-0010](adr/0010-transactional-outbox.md)).
-- Key every message by the entity whose order matters (`order_id`).
+- Key every message by the entity whose order matters (`order_id` for payment messages, `event_id` for seat events).
+- Seat status changes are published by the seat repository itself (`booking.seat-events`); any new query that changes `seats.status`
+  must also do `version = version + 1 … RETURNING id, event_id, status, version` and publish through `seatRepo.events`.
 - Handlers must be idempotent: claim the message in the inbox (`outbox.Claim`) in the same transaction, or deduplicate by a business key.
   Return `kafkax.Permanent(err)` for errors that retrying cannot fix (they go to the DLQ at once) ([ADR-0012](adr/0012-kafka-consumer-delivery.md)).
 - Ignore unknown message types; add fields instead of changing them.
@@ -118,7 +127,16 @@ docker compose exec redpanda rpk topic list
 docker compose exec redpanda rpk topic consume payment.commands -n 5 -f '%k %h{ce_type} %v\n'
 docker compose exec redpanda rpk group describe booking-checkout-saga      # lag per partition
 docker compose exec redpanda rpk topic consume payment.events.booking-checkout-saga.dlq   # dead letters (x-error header says why)
+docker compose exec redpanda rpk topic consume booking.seat-events -o end -f '%k %v\n'    # live seat changes
 ```
+
+Two ways to consume, pick by intent:
+
+| | `kafkax.NewConsumer` (consumer group) | `kafkax.NewTailReader` (no group) |
+|---|---|---|
+| Each record goes to | **one** replica of the group | **every** reader |
+| Offsets | committed after handling (at least once) | not committed; starts at the end |
+| Use for | work that must be done (saga steps, charges) | notifications every replica needs (realtime fan-out) |
 
 ## Repository security
 
@@ -171,11 +189,13 @@ A service with its own database: add `CREATE DATABASE <name>;` to `compose/postg
 |---|---|---|---|
 | Unit | `internal/domain`, `internal/adapter/authn`, `internal/config`; payment `internal/resilience`, `internal/mockbank`, `internal/adapter/bank`; `pkg/*` | No | Business rules, crypto, config parsing, retry/backoff/breaker (fake clock), bank client against the mock bank, interceptors — table-driven |
 | Integration | `internal/adapter/postgres` | Yes | Repositories against a real PostgreSQL (constraints, locking, pagination, rollback, fencing) |
-| Integration | `internal/adapter/valkey` | Yes | Seat lock scripts against a real Valkey (all-or-nothing, fencing tokens, stale unlock, 50 concurrent lockers) |
+| Integration | `internal/adapter/valkey` | Yes | Lua scripts against a real Valkey: seat lock (all-or-nothing, fencing tokens, stale unlock, 50 concurrent lockers), waiting room (order, rate, no banking, 50 concurrent joins), token bucket (burst, refill, cap, 100 concurrent requests) |
 | Integration | payment `internal/adapter/postgres` | Yes | Ledger constraints enforced by the database (unbalanced, single entry, currency mix, append-only), idempotent payment creation |
 | Integration | `pkg/kafkax`, `pkg/outbox` | Yes | Consumer against a real Redpanda (order per key, retry topic, DLQ, redelivery after shutdown mid-batch, trace continuation); outbox relay and inbox against a real PostgreSQL (ordering, rollback, Kafka down, single active relay) |
-| End-to-end + contract | booking `internal/e2e` | Yes | The whole app over HTTP; every response is validated against `api/openapi.yaml`. Includes concurrent seat contention for **all three hold strategies**, parallel expiry workers, the checkout saga driven step by step (`saga_test.go`: success, decline, timeouts, compensation, late and duplicate events, seats lost) and the real worker against Redpanda (`pipeline_test.go`) |
+| End-to-end + contract | booking `internal/e2e` | Yes | The whole app over HTTP; every response is validated against `api/openapi.yaml`. Includes concurrent seat contention for **all three hold strategies**, parallel expiry workers, the checkout saga driven step by step (`saga_test.go`: success, decline, timeouts, compensation, late and duplicate events, seats lost), the real worker against Redpanda (`pipeline_test.go`, incl. seat events), waiting room and rate limit over HTTP (`flashsale_test.go`) |
 | End-to-end | payment `internal/e2e` | Yes | Real gRPC server + mock bank: charge/replay/refund, bank timeout + reconciliation, deadline propagation, circuit breaker, service auth, ledger consistency under random failures; saga commands (`commands_test.go`: re-sent commands, tombstones, deferred refunds, permanent errors, trace continuation) |
+| Unit (concurrency) | realtime `internal/hub`, `internal/ws` | No | Fan-out, slow/stuck clients dropped, ping timeout, connection limit, origin check, shutdown 1001 — under `-race` with **goleak** (`goleak.VerifyTestMain`: a test fails if it leaves a goroutine behind) |
+| End-to-end | realtime `internal/e2e` | Yes | **Two replicas** + Redpanda: a client on either replica receives its event's seat updates, in order, and nothing else |
 | Chaos | `loadtest/sagachaos` | Yes | Every real binary, payment killed mid-saga (see below) |
 | Load | `loadtest/` | Yes | k6: thousands of simultaneous buyers; correctness verified with SQL afterwards (see below) |
 
@@ -228,6 +248,27 @@ Scenario 1 (`-down 5s`) ends with every order confirmed (the saga re-sends the c
 ends with the late orders `failed/payment_timeout` and refunded. Process logs are in `loadtest/results/chaos-*.log`.
 Stop locally running workers first: they share Redpanda's consumer groups.
 
+## Realtime fan-out test
+
+```bash
+make up                                  # Redpanda
+make ws-fanout                           # 10 000 connections by default; ARGS="-conns 20000 -dialers 500"
+```
+
+`loadtest/wsfanout` builds and starts `dist/realtime-api` (port 18085, its own topic), reads the server's `/metrics` while idle, opens N
+WebSocket connections watching one event from a separate process, reads `/metrics` again, then produces one `SeatsChanged` to Kafka and
+records when each client receives it:
+
+```
+server idle:            goroutines     17  heap in use     3.5 MiB  RSS    15.1 MiB
+server with 10000 conns: goroutines  20017  heap in use   190.4 MiB  RSS   349.1 MiB  (dialled in 549ms)
+per connection:         goroutines   2.00  heap    19.1 KiB  RSS    34.2 KiB
+fan-out of 1 update:    p50 52.307ms  p99 87.907ms  max 88.039ms  (Kafka produce → every client)
+```
+
+Client and server share the machine, so the numbers are an upper bound for latency. Above ~28k connections from one client IP to one
+port you run out of ephemeral ports; raise `ulimit -n` if dials fail with "too many open files".
+
 ## Database migrations
 
 - Each service has its own `migrations/` directory; pick the service with `SERVICE=<svc>`.
@@ -259,6 +300,7 @@ Docs are organized **by topic**, not by phase. When code changes, update the mat
 | New/changed endpoint, auth or error behaviour | `api.md`, `api-flows.md`, `services/<svc>/api/openapi.yaml` |
 | New/changed table, column, constraint, index or query | `database.md` |
 | Payment flow, gRPC contract, ledger, bank behaviour | `payments.md`, `proto/` (+ `make proto`) |
+| Realtime protocol, seat events, waiting room, rate limit | `realtime.md`, `proto/booking/` (+ `make proto`) |
 | New service, infrastructure component, layer or data flow | `architecture.md` |
 | New/changed environment variable or port | `configuration.md` (+ `.env.example`) |
 | New Make target, tool or convention | `development.md` |

@@ -25,6 +25,7 @@ cd ticket-booking
 cp .env.example .env                                       # optional — infra ports/credentials
 cp services/booking/.env.example services/booking/.env     # booking service config (required for make run)
 cp services/payment/.env.example services/payment/.env     # payment service, worker and mock bank config
+cp services/realtime/.env.example services/realtime/.env   # realtime (live seat map) config
 make tools                                                 # install golangci-lint, goose, sqlc, buf (pinned) into ./bin
 make up                                                    # start local infrastructure and wait until healthy
 make db-create SERVICE=payment                             # only needed if your Postgres volume predates the payment service
@@ -33,7 +34,8 @@ make migrate-up SERVICE=payment                            # payment schema
 ```
 
 `INTERNAL_AUTH_SECRET` must be identical in both `.env` files (the templates already match).
-Coming from an older checkout? Re-copy the `.env.example` files (Phase 4 added `SAGA_*`, `KAFKA_*`, `OUTBOX_*` and removed `PAYMENT_TIMEOUT`).
+Coming from an older checkout? Re-copy the `.env.example` files (Phase 4 added `SAGA_*`, `KAFKA_*`, `OUTBOX_*` and removed `PAYMENT_TIMEOUT`;
+Phase 5 added `WAITING_ROOM_*`, `ADMISSION_TOKEN_TTL`, `RATE_LIMIT_*` and `services/realtime/.env`) and run `make migrate-up`.
 
 After `make up`:
 
@@ -56,6 +58,7 @@ make run SERVICE=payment          # payment gRPC on :9090 (admin :9091) — book
 make run-worker SERVICE=payment   # payment worker: charges/refunds from Kafka, outbox relay, reconciliation (admin :9092)
 make run-worker                   # booking worker: outbox relay, checkout saga, expiring holds (admin :9093)
 make run                          # booking API on http://localhost:8000 (loads services/booking/.env)
+make run SERVICE=realtime         # optional: live seat map on ws://localhost:8085 (admin :9094)
 ```
 
 The API alone is enough for everything except paying: confirm then returns `202` and the order stays `confirming` until the workers run
@@ -67,7 +70,9 @@ The API alone is enough for everything except paying: confirm then returns `202`
 | http://localhost:8000/openapi.yaml | OpenAPI spec |
 | http://localhost:8000/readyz | Readiness (checks the database) |
 | http://localhost:9093/metrics | booking worker metrics (outbox, consumer, saga) |
-| http://localhost:8080 | Redpanda Console — topics `payment.commands`, `payment.events`, consumer groups |
+| http://localhost:8080 | Redpanda Console — topics `payment.commands`, `payment.events`, `booking.seat-events`, consumer groups |
+| ws://localhost:8085/v1/events/{id}/seats/live | Live seat map ([realtime.md](realtime.md#protocol)) |
+| http://localhost:9094/metrics | realtime metrics (connections, drops, fan-out delay) |
 
 Stop with `Ctrl+C` — the server shuts down gracefully (in-flight requests finish). Press `Ctrl+C` twice to force quit.
 
@@ -100,6 +105,13 @@ Both create their Kafka topics on start-up and keep running (and retrying) if Ka
    ```
 6. Kill the payment worker (`Ctrl+C` or `kill -9`) in the middle of a checkout and start it again: the order still ends `confirmed` or
    `failed` + refunded. `make chaos-saga` automates exactly this.
+7. Watch the seat map live while you place / confirm / cancel orders (any WebSocket client, e.g. `websocat`):
+   ```bash
+   websocat ws://localhost:8085/v1/events/<event-id>/seats/live
+   ```
+8. Flash sale: create an event with `"waiting_room": true`, then as a buyer `POST /v1/events/{id}/queue` → poll `GET …/queue` until
+   `admitted` → place the order with header `Admission-Token: <admission_token>` ([api.md › Flash sales](api.md#flash-sales-waiting-room)).
+   Hammer `POST /v1/orders` to see the rate limit answer `429`.
 
 Swagger UI: click **Authorize** and paste the `access_token` from the login response.
 
@@ -169,7 +181,11 @@ make clean   # remove coverage/, dist/
 | `HOLD_STRATEGY=redis requires VALKEY_URL` / `ping valkey: … refused` | Set `VALKEY_URL` in `services/booking/.env` and make sure `make up` is running |
 | Data gone after `make loadtest` | Expected — the load test wipes the local DB. Recreate data via the API |
 | Order stuck in `confirming` | The workers are not running (`make run-worker`, `make run-worker SERVICE=payment`) or cannot reach Kafka (`KAFKA_BROKERS`, `make up`). Check `localhost:9093/readyz` and the `saga` / `outbox` log lines |
-| `relation "order_sagas" does not exist` / `outbox_messages` | New migrations → `make migrate-up` and `make migrate-up SERVICE=payment` |
+| `relation "order_sagas" does not exist` / `outbox_messages` / `column "version" does not exist` | New migrations → `make migrate-up` and `make migrate-up SERVICE=payment` |
+| `503 waiting room is not available` | `VALKEY_URL` is not set in `services/booking/.env` (or Valkey is down) |
+| `403 … join the queue` on `POST /v1/orders` | The event has a waiting room: get an admission token first (`POST /v1/events/{id}/queue`) |
+| `429 Too Many Requests` | Per-user rate limit — wait `Retry-After`; raise or disable (`RATE_LIMIT_BURST=0`) for local experiments |
+| No live seat updates | The booking worker must run (its relay publishes the seat events) and realtime must reach Kafka (`localhost:9094/readyz`). A WebSocket from a browser page on another origin needs `WS_ALLOWED_ORIGINS` |
 | `KAFKA_BROKERS: required environment variable` | Old `.env` → copy the new keys from `.env.example` |
 | Tests fail with `Cannot connect to the Docker daemon` | Start Docker, or run `make test-unit` |
 | `go: command not found` when running `make` | Go is not on your shell's `PATH` |

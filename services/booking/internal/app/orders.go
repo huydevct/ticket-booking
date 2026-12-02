@@ -22,6 +22,7 @@ type OrderService struct {
 	uow    UnitOfWork
 	holder SeatHolder
 	locker SeatLocker // only for the redis strategy; nil otherwise
+	admit  AdmissionTokens
 	clock  Clock
 	ttl    time.Duration
 	saga   SagaConfig
@@ -30,10 +31,12 @@ type OrderService struct {
 
 // OrderServiceConfig configures an OrderService.
 type OrderServiceConfig struct {
-	Holder  SeatHolder
-	Locker  SeatLocker // required when Holder is RedisHolder
-	HoldTTL time.Duration
-	Saga    SagaConfig
+	Holder SeatHolder
+	Locker SeatLocker // required when Holder is RedisHolder
+	// Admission checks the token required to order seats of an event with a waiting room.
+	Admission AdmissionTokens
+	HoldTTL   time.Duration
+	Saga      SagaConfig
 }
 
 // NewOrderService builds an OrderService.
@@ -48,7 +51,7 @@ func NewOrderService(repos Repositories, uow UnitOfWork, clk Clock, logger *slog
 		return nil, fmt.Errorf("order service: %w", err)
 	}
 	return &OrderService{
-		repos: repos, uow: uow, holder: cfg.Holder, locker: cfg.Locker,
+		repos: repos, uow: uow, holder: cfg.Holder, locker: cfg.Locker, admit: cfg.Admission,
 		clock: clk, ttl: cfg.HoldTTL, saga: cfg.Saga, logger: logger,
 	}, nil
 }
@@ -61,6 +64,8 @@ type PlaceOrderInput struct {
 	EventID        uuid.UUID
 	SeatIDs        []uuid.UUID
 	IdempotencyKey string
+	// AdmissionToken is required for events with a waiting room (see QueueService).
+	AdmissionToken string
 }
 
 const maxIdempotencyKeyLength = 255
@@ -91,6 +96,11 @@ func (s *OrderService) PlaceOrder(ctx context.Context, p Principal, in PlaceOrde
 	}
 	if err != nil {
 		return domain.Order{}, false, err
+	}
+	if event.WaitingRoom {
+		if err := s.checkAdmission(event.ID, p.UserID, in.AdmissionToken, now); err != nil {
+			return domain.Order{}, false, err
+		}
 	}
 	order, err := domain.NewOrder(newID(), p.UserID, &event, in.SeatIDs, s.ttl, now)
 	if err != nil {
@@ -299,4 +309,17 @@ func (e *OrderExpirer) ExpireDue(ctx context.Context, batch int) (int, error) {
 		return nil
 	})
 	return n, err
+}
+
+// checkAdmission lets a buyer of a waiting-room event through only with a valid admission token.
+// The check is stateless (a signed token), so the order hot path does not touch the queue.
+func (s *OrderService) checkAdmission(eventID, userID uuid.UUID, token string, now time.Time) error {
+	if s.admit == nil {
+		return domain.Unavailable("this event sells through a waiting room, which is not available")
+	}
+	if token == "" {
+		return domain.Forbidden("this event sells through a waiting room: join the queue (POST /v1/events/" +
+			eventID.String() + "/queue) and send the admission token in the Admission-Token header")
+	}
+	return s.admit.Verify(token, eventID, userID, now)
 }

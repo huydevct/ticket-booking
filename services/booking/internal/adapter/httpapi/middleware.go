@@ -3,9 +3,11 @@ package httpapi
 import (
 	"context"
 	"log/slog"
+	"math"
 	"net/http"
 	"regexp"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 
@@ -182,4 +184,39 @@ func authenticate(v TokenVerifier, logger *slog.Logger) func(http.Handler) http.
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
 		})
 	}
+}
+
+// limited applies the per-user rate limit (token bucket) to a route. Anonymous requests pass
+// through: the use case rejects them anyway. If the limiter itself fails, the request is let
+// through (fail open) — a Valkey outage must not take the whole API down with it.
+func (h *handler) limited(next http.Handler) http.Handler {
+	if h.Limiter == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := principalFrom(r.Context())
+		if !p.IsAuthenticated() {
+			next.ServeHTTP(w, r)
+			return
+		}
+		d, err := h.Limiter.Allow(r.Context(), "user:"+p.UserID.String())
+		if err != nil {
+			h.Logger.WarnContext(r.Context(), "rate limiter unavailable, request allowed", slog.Any("error", err))
+			next.ServeHTTP(w, r)
+			return
+		}
+		// RateLimit header fields (IETF draft): the client can slow down before it is refused.
+		w.Header().Set("RateLimit-Limit", strconv.Itoa(d.Limit))
+		w.Header().Set("RateLimit-Remaining", strconv.Itoa(d.Remaining))
+		if d.Allowed {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(d.RetryAfter.Seconds())))))
+		writeJSONType(w, http.StatusTooManyRequests, "application/problem+json", problem{
+			Type: "about:blank", Title: http.StatusText(http.StatusTooManyRequests), Status: http.StatusTooManyRequests,
+			Detail:   "too many requests; slow down and retry after the Retry-After delay",
+			Instance: r.URL.Path, RequestID: logx.RequestID(r.Context()),
+		})
+	})
 }

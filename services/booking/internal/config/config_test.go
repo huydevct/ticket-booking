@@ -22,7 +22,9 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.HTTP.Addr != ":8000" || cfg.Auth.AccessTokenTTL != 15*time.Minute || cfg.DB.MaxConns != 10 || !cfg.DocsEnabled ||
 		cfg.Orders.HoldStrategy != "conditional" || cfg.Orders.HoldTTL != 10*time.Minute ||
-		cfg.Saga.StepTimeout != 30*time.Second || cfg.Saga.MaxAttempts != 3 {
+		cfg.Saga.StepTimeout != 30*time.Second || cfg.Saga.MaxAttempts != 3 ||
+		cfg.WaitingRoom.Batch != 50 || cfg.WaitingRoom.Interval != time.Second || cfg.WaitingRoom.AdmissionTTL != 10*time.Minute ||
+		cfg.RateLimit.PerSecond != 2 || cfg.RateLimit.Burst != 10 || !cfg.RateLimit.Enabled() {
 		t.Errorf("unexpected defaults: %+v", cfg)
 	}
 }
@@ -41,6 +43,8 @@ func TestLoadErrors(t *testing.T) {
 		{"redis needs valkey", map[string]string{"DATABASE_URL": "x", "JWT_SECRET": validSecret, "HOLD_STRATEGY": "redis"}, "requires VALKEY_URL"},
 		{"access ttl longer than refresh", map[string]string{"DATABASE_URL": "x", "JWT_SECRET": validSecret, "ACCESS_TOKEN_TTL": "2h", "REFRESH_TOKEN_TTL": "1h"}, "shorter than"},
 		{"saga without attempts", map[string]string{"DATABASE_URL": "x", "JWT_SECRET": validSecret, "SAGA_MAX_ATTEMPTS": "0"}, "SAGA_MAX_ATTEMPTS"},
+		{"waiting room without batch", map[string]string{"DATABASE_URL": "x", "JWT_SECRET": validSecret, "WAITING_ROOM_BATCH": "0"}, "WAITING_ROOM_BATCH"},
+		{"rate limit without rate", map[string]string{"DATABASE_URL": "x", "JWT_SECRET": validSecret, "RATE_LIMIT_PER_SECOND": "0"}, "RATE_LIMIT"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

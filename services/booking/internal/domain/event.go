@@ -48,6 +48,8 @@ type Event struct {
 	Currency    string // ISO 4217, all seat prices of the event use it
 	Status      EventStatus
 	PublishedAt *time.Time
+	// WaitingRoom: buyers must queue for an admission token before placing an order (flash sale).
+	WaitingRoom bool
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 }
@@ -58,6 +60,7 @@ type EventDetails struct {
 	Description string
 	StartsAt    time.Time
 	EndsAt      time.Time
+	WaitingRoom bool
 }
 
 func (d *EventDetails) normalize() {
@@ -103,6 +106,7 @@ func NewEvent(id, venueID uuid.UUID, d EventDetails, currency string, now time.T
 		EndsAt:      d.EndsAt,
 		Currency:    currency,
 		Status:      EventDraft,
+		WaitingRoom: d.WaitingRoom,
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}, nil
@@ -120,7 +124,7 @@ func (e *Event) UpdateDetails(d EventDetails, now time.Time) error {
 	if err := v.Err(); err != nil {
 		return err
 	}
-	e.Name, e.Description, e.StartsAt, e.EndsAt = d.Name, d.Description, d.StartsAt, d.EndsAt
+	e.Name, e.Description, e.StartsAt, e.EndsAt, e.WaitingRoom = d.Name, d.Description, d.StartsAt, d.EndsAt, d.WaitingRoom
 	e.UpdatedAt = now
 	return nil
 }

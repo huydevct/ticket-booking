@@ -210,6 +210,46 @@ type AccessTokenIssuer interface {
 	Issue(u domain.User, now time.Time) (token string, expiresAt time.Time, err error)
 }
 
+// ---- flash sales (ADR-0014) ----
+
+// WaitingRoom is the queue of buyers of an event that sells through a waiting room.
+// Users are admitted from the head of the queue at a fixed rate.
+type WaitingRoom interface {
+	// Enter puts the user at the end of the event's queue, or keeps their place if they are already in it.
+	// The queue is forgotten after closesAt.
+	Enter(ctx context.Context, eventID, userID uuid.UUID, now, closesAt time.Time) (QueuePlace, error)
+	// Place returns the user's place; ok is false if the user is not in the queue.
+	Place(ctx context.Context, eventID, userID uuid.UUID, now time.Time) (place QueuePlace, ok bool, err error)
+}
+
+// QueuePlace is where a user stands in a waiting room.
+type QueuePlace struct {
+	Admitted bool
+	Ahead    int           // users still waiting in front of this one; 0 when admitted
+	Size     int           // users who ever joined the queue
+	Wait     time.Duration // estimated time until admission; 0 when admitted
+}
+
+// AdmissionTokens issues and checks the tokens that let an admitted user order seats of one event.
+type AdmissionTokens interface {
+	Issue(eventID, userID uuid.UUID, now time.Time) (token string, expiresAt time.Time, err error)
+	// Verify returns a domain error when the token is not valid for this event and user at now.
+	Verify(token string, eventID, userID uuid.UUID, now time.Time) error
+}
+
+// RateLimiter limits how often one key (e.g. a user) may do something.
+type RateLimiter interface {
+	Allow(ctx context.Context, key string) (RateDecision, error)
+}
+
+// RateDecision is the outcome of one RateLimiter.Allow call.
+type RateDecision struct {
+	Allowed    bool
+	Remaining  int           // requests still allowed right now
+	RetryAfter time.Duration // when Allowed is false: how long until the next request may pass
+	Limit      int           // burst size
+}
+
 // Clock returns the current time.
 type Clock interface {
 	Now() time.Time

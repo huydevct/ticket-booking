@@ -29,11 +29,13 @@ echo "==> seeding $USERS buyers and $SEATS seats"
 docker compose -f "$ROOT/compose.yaml" exec -T valkey valkey-cli FLUSHALL > /dev/null
 
 # The seat contention test never confirms orders: no worker, Kafka or payment service needed.
+# The per-user rate limit is off: the test measures the hold strategies, not the limiter.
 echo "==> starting booking-api (HOLD_STRATEGY=$STRATEGY, DATABASE_MAX_CONNS=$DB_CONNS)"
 DATABASE_URL="postgres://booking:booking@localhost:5432/booking?sslmode=disable" \
 JWT_SECRET="$SECRET" \
 HOLD_STRATEGY="$STRATEGY" \
 VALKEY_URL="redis://localhost:16379/0" \
+RATE_LIMIT_BURST=0 \
 DATABASE_MAX_CONNS="$DB_CONNS" \
 LOG_LEVEL=warn DOCS_ENABLED=false \
   "$ROOT/dist/booking-api" > "$OUT/api-$STRATEGY.log" 2>&1 &

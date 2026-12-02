@@ -25,17 +25,19 @@ Every request passes through the same middleware chain before reaching a handler
 
 ```mermaid
 flowchart LR
-    A[client] --> B[requestID] --> C[accessLog] --> D[recoverer] --> E[securityHeaders] --> F[authenticate] --> G[router] --> H[handler]
+    A[client] --> B[requestID] --> T[traceRequests] --> C[accessLog] --> D[recoverer] --> E[securityHeaders] --> F[authenticate] --> G[router] --> R["rate limit (buyer writes)"] --> H[handler]
 ```
 
 | Step | Does | Can stop the request with |
 |---|---|---|
 | `requestID` | Uses `X-Request-ID` if it matches `^[A-Za-z0-9._-]{1,128}$`, otherwise generates a UUID; puts it in the context and the response header | — |
+| `traceRequests` | Starts a server span (continuing an incoming `traceparent`), returns `X-Trace-ID` | — |
 | `accessLog` | After the response: logs method, path, status, bytes, `duration_ms` (health probes at debug level, 5xx at error) | — |
 | `recoverer` | Catches panics, logs the stack trace | 500 problem |
 | `securityHeaders` | `X-Content-Type-Options: nosniff`; `Cache-Control: no-store` on `/v1/*` | — |
 | `authenticate` | No `Authorization` header → anonymous. Otherwise requires `Bearer <jwt>`, verifies HS256 signature, `iss`, `aud`, `exp` and stores the `Principal` (user ID + role) in the context | 401 problem |
 | router | Go `http.ServeMux` method + path patterns | plain-text 404/405 for unknown routes |
+| rate limit | Only on place order, confirm, cancel, join queue, and only for authenticated callers: takes a token from the user's bucket in Valkey (Lua). Sets `RateLimit-Limit` / `RateLimit-Remaining`. Valkey error → request allowed, WARN logged | 429 problem + `Retry-After` |
 
 Inside a handler the order is always:
 
@@ -47,7 +49,7 @@ Inside a handler the order is always:
 
 > Because parsing happens before the use case, an anonymous request with an invalid body or ID gets **400**, not 401.
 
-Error rendering (`writeError`): `*domain.Error` → status by kind (validation 400, not found 404, conflict 409, unauthenticated 401, forbidden 403, unprocessable 422) with its message as `detail`; any other error → 500 with a generic message, logged with the `request_id`. A cancelled request (client went away) is logged and nothing is written.
+Error rendering (`writeError`): `*domain.Error` → status by kind (validation 400, not found 404, conflict 409, unauthenticated 401, forbidden 403, unprocessable 422, unavailable 503) with its message as `detail`; any other error → 500 with a generic message, logged with the `request_id`. A cancelled request (client went away) is logged and nothing is written.
 
 ---
 
@@ -60,7 +62,8 @@ Error rendering (`writeError`): `*domain.Error` → status by kind (validation 4
 ### `GET /readyz` — readiness
 
 1. If shutdown has started → `503 {"status":"shutting_down"}`.
-2. `pool.Ping` with a 2 s timeout. Failure → `503 {"status":"unavailable"}` (warning logged).
+2. `pool.Ping` with a 2 s timeout — and Valkey `PING` when `HOLD_STRATEGY=redis` (the only case where Valkey is a hard dependency).
+   Failure → `503 {"status":"unavailable"}` (warning logged).
 3. `200 {"status":"ok"}`.
 
 ### `GET /openapi.yaml`, `GET /docs`
@@ -230,7 +233,7 @@ Errors: 400, 401, 403.
 
 | Step | Detail |
 |---|---|
-| 1 | Decode `{venue_id, currency, name, description, starts_at, ends_at}` (timestamps must be RFC 3339 → else 400) |
+| 1 | Decode `{venue_id, currency, name, description, starts_at, ends_at, waiting_room}` (timestamps must be RFC 3339 → else 400; `waiting_room` defaults to `false`) |
 | 2 | `requireAdmin` |
 | 3 | `domain.NewEvent`: venue_id present; name 1–200; description ≤ 5000; `starts_at` in the future; `ends_at` after `starts_at`; duration ≤ 30 days; currency 3 letters (upper-cased). Times are stored in UTC. All violations reported together |
 | 4 | `GetVenue(venue_id)` — missing → **400** on field `venue_id` (it is an input problem, not a missing URL resource) |
@@ -353,10 +356,38 @@ Errors: 400, 401, 403, 404, 409.
 |---|---|
 | 1 | Same visibility check as `GET /v1/events/{id}` (non-admins: published only → else 404) |
 | 2 | `ListSeatsByEvent`: `ORDER BY section, row_label, number` (text ordering: row `"10"` sorts before `"2"`) |
-| 3 | Each seat is reported with its **effective** status: `held` with `held_until` in the past → `available` |
+| 3 | Each seat is reported with its **effective** status: `held` with `held_until` in the past → `available` — and its `version` |
 | 4 | `200 {event_id, items}` — the full map, not paginated (≤ a few thousand seats per event) |
 
-The two queries are not in one transaction; a seat map is a read-only snapshot.
+The two queries are not in one transaction; a seat map is a read-only snapshot. Live changes: [realtime.md](realtime.md).
+
+### Seat events (every seat status change)
+
+Not an endpoint: every query that changes seat statuses — `HoldSeatsConditional`, `MarkSeatsHeld`, `SellOrderSeats`, `ReleaseOrderSeats` —
+also does `version = version + 1` and `RETURNING id, event_id, status, version`, and the seat repository writes one `SeatsChanged`
+(per event) into `outbox_messages` in the same transaction. Nothing changed → nothing written. The worker's relay publishes it to
+`booking.seat-events` (key = event ID); the realtime service pushes it to browsers.
+
+---
+
+## Waiting room (flash sales)
+
+### `POST /v1/events/{id}/queue` — join
+
+| Step | Detail |
+|---|---|
+| 1 | Rate limit (per user) → 429 |
+| 2 | `id` UUID (400); authenticated (401) |
+| 3 | `GetEvent`: missing or not published → **404**; `waiting_room = false` → **409**; not on sale (started) → **409**; Valkey not configured → **503** |
+| 4 | Valkey Lua script, atomic: `ZADD` the user with the next sequence number unless already queued (keeps the place); advance admissions — if the current `WAITING_ROOM_INTERVAL` window ended, start a new one with `WAITING_ROOM_BATCH` fresh admissions; admit the head of the queue while the window has admissions left; set the keys to expire at the event's start; return `ZRANK`, queue size, admitted count |
+| 5 | `rank < admitted` → admitted: sign an admission token (HS256, `aud=booking-admission`, `sub`=user, `event_id`, `ADMISSION_TOKEN_TTL`) |
+| 6 | `200 {status, position, queue_size, estimated_wait_seconds, admission_token, admission_expires_at}`; while waiting, `Retry-After` = estimated wait (≥ 1 s) |
+
+### `GET /v1/events/{id}/queue` — your place
+
+Same as joining, without step 1 and without adding the user: not in the queue → **404**. An admitted user gets a fresh token on every call.
+
+---
 
 Errors: 400, 401, 404.
 
@@ -400,10 +431,12 @@ sequenceDiagram
 
 | Step | Detail |
 |---|---|
+| 0 | Rate limit (per user) → 429 |
 | 1 | Decode `{event_id, seat_ids}`; caller must be authenticated (401) |
 | 2 | `Idempotency-Key` header present, ≤ 255 chars → else 400 (field `Idempotency-Key`) |
 | 3 | **Replay check first**: `request_hash` = SHA-256(event_id + sorted seat IDs). `GetOrderByIdempotencyKey(user, key)` → found & same hash → `201` + `Idempotent-Replayed: true`; found & different hash → **422** |
 | 4 | `GetEvent`: missing or not published → 400 (field `event_id`) |
+| 4b | Event has a waiting room → verify `Admission-Token` (signature, audience, user, event, expiry — no I/O) → else **403** |
 | 5 | `domain.NewOrder`: event on sale (published, not started → else 409); 1–10 seats, no duplicates, no nil IDs (400). Seat IDs are **sorted** — every transaction locks seats in the same order, so overlapping orders cannot deadlock |
 | 6 | *(redis only)* lock all seats in Valkey (TTL `SEAT_LOCK_TTL`); someone else holds one → **409** without touching the database |
 | 7 | **Transaction**: `CreateOrder` first — a concurrent duplicate with the same key waits on the unique index and then fails, then goes to step 3's replay |
@@ -425,8 +458,10 @@ Strategy comparison with load test numbers: [ADR-0005](adr/0005-seat-hold-strate
 |---|---|
 | 400 | Bad body, missing/long `Idempotency-Key`, unknown/unpublished event, empty/duplicate/too many seats |
 | 401 | Anonymous |
+| 403 | Flash-sale event without a valid `Admission-Token` |
 | 409 | Seat(s) not available (message lists them), event not on sale, seats locked by another buyer (redis), Postgres deadlock/serialization abort |
 | 422 | `Idempotency-Key` reused with a different request |
+| 429 | Rate limit |
 
 ### `GET /v1/orders/{id}`
 
@@ -492,7 +527,7 @@ the saga owns it until it ends.
 
 ### `POST /v1/orders/{id}/cancel`
 
-Same locking as confirm. `Order.Cancel` (pending only → else 409), then `ReleaseOrderSeats`: `UPDATE seats SET status='available', order_id=NULL, held_until=NULL WHERE order_id=$1 AND status='held'`. The seats are buyable immediately.
+Same locking as confirm. `Order.Cancel` (pending only → else 409), then `ReleaseOrderSeats`: `UPDATE seats SET status='available', order_id=NULL, held_until=NULL, version=version+1 WHERE order_id=$1 AND status='held' RETURNING …` + a `SeatsChanged` in the outbox. The seats are buyable immediately.
 
 ---
 
@@ -504,7 +539,7 @@ and a failed job restarts after 5 s.
 | Job | What |
 |---|---|
 | expire-orders | every `WORKER_INTERVAL`, below |
-| outbox-relay | publishes `outbox_messages` to Kafka ([ADR-0010](adr/0010-transactional-outbox.md)) |
+| outbox-relay | publishes `outbox_messages` to Kafka — payment commands and seat events ([ADR-0010](adr/0010-transactional-outbox.md)) |
 | saga-consumer | consumes `payment.events` into the saga (group `booking-checkout-saga`) |
 | saga-timeouts | acts on sagas past `deadline_at` ([payments.md › Checkout saga](payments.md#checkout-saga)) |
 
@@ -520,7 +555,8 @@ sequenceDiagram
         W->>DB: BEGIN
         W->>DB: SELECT … FROM orders WHERE status='pending' AND expires_at <= now ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED
         loop each order
-            W->>DB: UPDATE seats SET status='available', order_id=NULL … WHERE order_id=$1 AND status='held'
+            W->>DB: UPDATE seats SET status='available', order_id=NULL, version=version+1 … WHERE order_id=$1 AND status='held'
+            W->>DB: INSERT outbox_messages (SeatsChanged)
             W->>DB: UPDATE orders SET status='expired'
         end
         W->>DB: COMMIT

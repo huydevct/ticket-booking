@@ -57,7 +57,10 @@ func New(d Deps) (*Server, error) {
 		return nil, fmt.Errorf("create auth service: %w", err)
 	}
 
-	orderCfg := app.OrderServiceConfig{HoldTTL: d.Config.Orders.HoldTTL, Saga: SagaConfig(d.Config.Saga)}
+	admission := authn.NewAdmission([]byte(d.Config.Auth.JWTSecret), d.Config.Auth.JWTIssuer, d.Config.WaitingRoom.AdmissionTTL)
+	orderCfg := app.OrderServiceConfig{
+		HoldTTL: d.Config.Orders.HoldTTL, Saga: SagaConfig(d.Config.Saga), Admission: admission,
+	}
 	switch d.Config.Orders.HoldStrategy {
 	case app.StrategyConditional:
 		orderCfg.Holder = app.ConditionalHolder{}
@@ -81,7 +84,10 @@ func New(d Deps) (*Server, error) {
 		if err := d.Pool.Ping(ctx); err != nil {
 			return fmt.Errorf("postgres: %w", err)
 		}
-		if d.Valkey != nil {
+		// Valkey is a hard dependency only for the redis hold strategy. Otherwise it serves the
+		// waiting room and the rate limiter, which degrade on their own (503 / fail open): an
+		// outage must not take every replica out of the load balancer.
+		if d.Valkey != nil && d.Config.Orders.HoldStrategy == app.StrategyRedis {
 			if err := d.Valkey.Ping(ctx).Err(); err != nil {
 				return fmt.Errorf("valkey: %w", err)
 			}
@@ -89,10 +95,23 @@ func New(d Deps) (*Server, error) {
 		return nil
 	}, d.Logger)
 
+	// Flash-sale features live in Valkey. Without it the waiting room answers 503 and requests
+	// are not rate limited (cmd/api logs a warning).
+	var room app.WaitingRoom
+	var limiter app.RateLimiter
+	if d.Valkey != nil {
+		room = valkey.NewWaitingRoom(d.Valkey, d.Config.WaitingRoom.Batch, d.Config.WaitingRoom.Interval)
+		if d.Config.RateLimit.Enabled() {
+			limiter = valkey.NewRateLimiter(d.Valkey, d.Config.RateLimit.PerSecond, d.Config.RateLimit.Burst, d.Clock.Now)
+		}
+	}
+
 	handler := httpapi.New(httpapi.Options{
 		Auth:        authSvc,
 		Catalog:     app.NewCatalogService(repos, store, d.Clock),
 		Orders:      orders,
+		Queue:       app.NewQueueService(repos, room, admission, d.Clock),
+		Limiter:     limiter,
 		Verifier:    tokens,
 		Readiness:   readiness,
 		Clock:       d.Clock,

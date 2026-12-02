@@ -6,7 +6,7 @@
 >
 > Cách dùng: tick `[x]` khi xong. Mỗi phase chỉ coi là xong khi đạt **"Xong khi"** và tự trả lời được **"Tự hỏi"**. Mỗi quyết định kiến trúc quan trọng ghi 1 ADR trong `docs/adr/`.
 
-**Tiến độ:** Phase 0 ☑ · 1 ☑ · 2 ☑ · 3 ☑ · 4 ☑ · 5 ☐ · 6 ☐ · 7 ☐ · 8 ☐ · 9 ☐ · 10 ☐
+**Tiến độ:** Phase 0 ☑ · 1 ☑ · 2 ☑ · 3 ☑ · 4 ☑ · 5 ☑ · 6 ☐ · 7 ☐ · 8 ☐ · 9 ☐ · 10 ☐
 
 ---
 
@@ -388,20 +388,63 @@ make down       # tắt (giữ data) — `make nuke` để xoá luôn data
 
 ## Phase 5 — Realtime & Flash sale (~1–2 tuần)
 
-- [ ] `services/realtime`: WebSocket (`coder/websocket`) hoặc SSE
-- [ ] Heartbeat/ping, xử lý disconnect
-- [ ] **Backpressure**: buffer có giới hạn cho mỗi client, client chậm thì drop/ngắt
-- [ ] Fan-out khi chạy nhiều replica (Kafka hoặc Redis pub/sub)
-- [ ] **Waiting room** ảo bằng Redis sorted set + token vào cửa
-- [ ] Rate limit per-user (token bucket trên Redis)
-- [ ] Test `-race` + `goleak`
-- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
+- [x] `services/realtime`: WebSocket (`coder/websocket`), `GET /v1/events/{id}/seats/live` — service riêng, không cần DB — [ADR-0013](adr/0013-realtime-seat-map.md)
+- [x] Heartbeat/ping, xử lý disconnect (ping mỗi `WS_PING_INTERVAL`, không pong trong `WS_PING_TIMEOUT` → ngắt; client gửi data → 1008; shutdown → 1001 để client nối replica khác)
+- [x] **Backpressure**: buffer có giới hạn cho mỗi client (`WS_CLIENT_BUFFER`), `Publish` không bao giờ chặn — đầy thì ngắt client đó; write timeout; `WS_MAX_CONNECTIONS` → 503
+- [x] Fan-out khi chạy nhiều replica: mỗi replica đọc **toàn bộ** topic `booking.seat-events` bằng Kafka tail reader (không consumer group). Booking ghi `SeatsChanged` vào outbox trong cùng transaction đổi ghế; `seats.version` để client merge snapshot + stream
+- [x] **Waiting room** ảo bằng Redis sorted set + token vào cửa (Valkey; Lua mở cửa `WAITING_ROOM_BATCH` người mỗi `WAITING_ROOM_INTERVAL`, không job nền; admission token HS256, `PlaceOrder` chỉ verify chữ ký) — [ADR-0014](adr/0014-flash-sale-waiting-room-rate-limit.md)
+- [x] Rate limit per-user (token bucket Lua trên Valkey; 429 + `Retry-After` + `RateLimit-*`; Valkey lỗi → fail open)
+- [x] Test `-race` + `goleak` (`hub`, `ws` của realtime; `make test` luôn chạy `-race`)
+- [x] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
 
-**Xong khi:** 2 replica realtime, client ở replica nào cũng nhận đúng cập nhật ghế.
+**Xong khi:** 2 replica realtime, client ở replica nào cũng nhận đúng cập nhật ghế. ✅
+- `services/realtime/internal/e2e`: 2 replica (wiring y như `cmd/api`) + Redpanda thật; client nối replica 1 và client nối replica 2 cùng nhận
+  `held v1` rồi `sold v2` theo đúng thứ tự; client xem event khác chỉ nhận update của event mình.
+- Đầu bên kia của đường ống: `booking/internal/e2e/pipeline_test.go` — đặt vé + thanh toán thật qua worker → relay đẩy `SeatsChanged`
+  (`held v1`, `sold v2`, key = event) lên Kafka.
+- `make ws-fanout` (binary thật, 10 000 kết nối): một update tới đủ 10k client trong p50 **52 ms**, p99 **88 ms**.
 
 **Tự hỏi:**
-- Một goroutine/connection có ổn ở 10k connections không? Bộ nhớ bao nhiêu?
-- WebSocket vs SSE — khi nào chọn cái nào?
+- **Một goroutine/connection có ổn ở 10k connections không? Bộ nhớ bao nhiêu?**
+
+  > **Ổn**, và đã đo chứ không đoán (`make ws-fanout`, binary thật, client ở process khác):
+  >
+  > | | idle | 10 000 kết nối | mỗi kết nối |
+  > |---|---|---|---|
+  > | goroutines | 17 | 20 017 | **2** (một ghi, một đọc) |
+  > | heap in use | 3.5 MiB | 190 MiB | **~19 KiB** |
+  > | RSS | 15 MiB | 349 MiB | **~34 KiB** |
+  >
+  > Goroutine rẻ: stack khởi đầu 2–8 KiB và chỉ lớn khi cần; goroutine đang chờ channel/socket không tốn CPU — netpoller (epoll) của runtime
+  > đánh thức đúng goroutine có dữ liệu, nên mô hình "goroutine/connection" thực chất vẫn là epoll bên dưới. Phần lớn ~19 KiB heap là buffer
+  > `bufio` đọc/ghi của mỗi kết nối HTTP/WebSocket và buffer channel 64 message của hub, không phải goroutine.
+  >
+  > 10k kết nối ≈ 350 MiB RSS → vừa một pod 512 MiB. Thứ cần để ý ở quy mô này **không phải goroutine** mà là: giới hạn file descriptor
+  > (`ulimit -n`), bộ nhớ buffer, và client chậm (backpressure — nếu buffer không giới hạn, một client 3G có thể giữ hàng MB).
+  > Đến khoảng 100k+ kết nối/replica thì 2 goroutine + 2 bufio/kết nối mới thành chi phí chính; khi đó mới đáng đổi sang thư viện epoll
+  > zero-copy (gobwas/ws + netpoll) — đánh đổi lấy code khó đọc hơn nhiều. Trước đó, scale ngang thêm replica rẻ hơn.
+
+- **WebSocket vs SSE — khi nào chọn cái nào?**
+
+  > | | SSE | WebSocket |
+  > |---|---|---|
+  > | Hướng | server → client | hai chiều |
+  > | Giao thức | HTTP thường (`text/event-stream`), qua mọi proxy/CDN | Upgrade riêng, proxy phải hỗ trợ |
+  > | Reconnect | trình duyệt tự làm (`EventSource`), có `Last-Event-ID` để resume | tự viết (backoff + jitter) |
+  > | Phát hiện peer chết | chỉ khi ghi lỗi (TCP có thể mất vài phút) | ping/pong ở tầng giao thức |
+  > | Header auth | `EventSource` không gửi được `Authorization` | gửi được lúc handshake (hoặc token trong message đầu) |
+  > | Giới hạn | HTTP/1.1: 6 kết nối/domain/trình duyệt (HTTP/2 hết vấn đề) | không |
+  > | Binary | không (text) | có |
+  >
+  > **Chọn SSE** khi chỉ cần đẩy một chiều, muốn đơn giản tối đa, cần đi qua proxy "khó tính", và tận dụng reconnect + resume sẵn có của
+  > trình duyệt (feed thông báo, tiến độ job, giá cổ phiếu cho dashboard).
+  > **Chọn WebSocket** khi cần hai chiều (chat, game, collaborative editing), cần binary, hoặc cần phát hiện kết nối chết nhanh để giải phóng
+  > tài nguyên ở số lượng kết nối lớn.
+  >
+  > Seat map thực ra là một chiều — SSE cũng làm được. Ở đây chọn WebSocket vì: ping/pong phát hiện client chết trong ~30s (quan trọng khi
+  > giữ 10k kết nối), close code nói rõ lý do (1001 → nối replica khác), và để mở đường cho việc client đăng ký nhiều event / nhận trạng thái
+  > order trên cùng một kết nối. Cái giá là tự làm reconnect; giao thức "chờ `subscribed` → tải snapshot → merge theo `version`" thay cho
+  > `Last-Event-ID` (vốn khó làm đúng khi có nhiều replica, mỗi replica đọc Kafka từ một vị trí khác nhau).
 
 ---
 

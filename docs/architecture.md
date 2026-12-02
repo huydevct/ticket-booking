@@ -10,6 +10,9 @@ The system started as a **modular monolith** and splits into separate services o
 Payment is the first one split out ([ADR-0007](adr/0007-payment-service-grpc.md)). Checkout is a saga orchestrated by booking;
 booking and payment exchange commands and events through Kafka (Redpanda), published with a transactional outbox
 ([ADR-0010](adr/0010-transactional-outbox.md), [ADR-0011](adr/0011-checkout-saga-orchestration.md)).
+Every seat status change is also published (`booking.seat-events`) and pushed to browsers over WebSocket by the
+**realtime** service ([ADR-0013](adr/0013-realtime-seat-map.md)). Flash sales go through a Valkey waiting room, and buyer
+writes are rate limited per user ([ADR-0014](adr/0014-flash-sale-waiting-room-rate-limit.md)).
 
 ```
 ┌──────────────────────────────────── Developer machine ─────────────────────────────────────┐
@@ -24,7 +27,10 @@ booking and payment exchange commands and events through Kafka (Redpanda), publi
 │                              ▼      │   payment.commands ───▶│      ▼                      │
 │                       ┌─────────────┴────────────────────────┴─────────────┐               │
 │                       │ Redpanda :19092    ◀─── payment.events             │◄─ Console :8080│
-│                       └────────────────────────────────────────────────────┘               │
+│                       │   booking.seat-events (outbox, key = event_id)      │               │
+│                       └───────────────────────────┬────────────────────────┘               │
+│                                                   ▼ every replica reads every partition    │
+│ browser ◀──WebSocket── realtime :8085 (admin :9094)  — live seat map, no database          │
 │   ┌────────────────────────────────────────────┐  ┌──────────┐                             │
 │   │ Postgres :5432   databases: booking, payment│  │  Valkey  │                             │
 │   └────────────────────────────────────────────┘  │  :16379  │                             │
@@ -32,7 +38,7 @@ booking and payment exchange commands and events through Kafka (Redpanda), publi
 └────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Valkey is used for seat locks when `HOLD_STRATEGY=redis`.
+Valkey holds the waiting rooms and the rate-limit buckets, and the seat locks when `HOLD_STRATEGY=redis`.
 
 ## Components
 
@@ -42,6 +48,7 @@ Valkey is used for seat locks when `HOLD_STRATEGY=redis`.
 |---|---|---|---|
 | booking | `services/booking` | Public REST (OpenAPI) | Accounts & auth, venues, events, seat maps, orders (seat holds), **checkout saga** (orchestrator) |
 | payment | `services/payment` | Kafka commands/events (`payment.v1` messages) + internal gRPC (`payment.v1`) | Charges, refunds, double-entry ledger, bank client, reconciliation ([payments.md](payments.md)) |
+| realtime | `services/realtime` | Public WebSocket (`GET /v1/events/{id}/seats/live`) | Pushes seat changes (from `booking.seat-events`) to browsers; stateless, any number of replicas ([realtime.md](realtime.md)) |
 
 | Binary | Purpose |
 |---|---|
@@ -50,12 +57,13 @@ Valkey is used for seat locks when `HOLD_STRATEGY=redis`.
 | `payment/cmd/api` | gRPC API + admin port (`/metrics`, `/readyz`) |
 | `payment/cmd/worker` | Consumes booking's commands (charge, refund), relays payment's outbox, reconciles with the bank (admin `:9092`) |
 | `payment/cmd/mockbank` | Mock card acquirer (dev/test only) |
+| `realtime/cmd/api` | WebSocket server (`:8085`) + admin port (`:9094`: `/metrics`, `/readyz`) |
 
 Shared modules (module paths are prefixed with `github.com/huydevct/ticket-booking/`):
 
 | Module | Contents |
 |---|---|
-| `pkg` | Infrastructure shared by services — never business logic: `logx` (slog + request/trace IDs), `clock`, `svcauth` (service tokens), `grpcx` (interceptors, metrics), `tracing` (OpenTelemetry, W3C propagation), `kafkax` (message envelope, producer, at-least-once consumer with retry topic + DLQ), `outbox` (transactional outbox, relay, inbox), `testkit/redpandatest` |
+| `pkg` | Infrastructure shared by services — never business logic: `logx` (slog + request/trace IDs), `clock`, `svcauth` (service tokens), `grpcx` (interceptors, metrics), `tracing` (OpenTelemetry, W3C propagation), `kafkax` (message envelope, producer, at-least-once consumer with retry topic + DLQ, broadcast tail reader), `outbox` (transactional outbox, relay, inbox), `testkit/redpandatest` |
 | `gen/go` | Code generated from `proto/` by `buf` (committed) |
 
 Each service's `go.mod` points at `pkg` and `gen/go` with `replace` directives, so a module also builds outside the workspace (e.g. in a Docker build).
@@ -65,14 +73,14 @@ Each service's `go.mod` points at `pkg` and `gen/go` with `replace` directives, 
 | Component | Version | Role |
 |---|---|---|
 | PostgreSQL | 18 | Primary data store (source of truth) |
-| Valkey | 9.2 | Distributed seat locks (redis hold strategy); later cache and rate limiting (open-source Redis fork) |
-| Redpanda | 26.3 | Kafka API compatible broker: `payment.commands`, `payment.events` (+ `.retry` / `.dlq` topics per consumer group) |
+| Valkey | 9.2 | Waiting rooms (sorted sets), per-user rate limits (token buckets), distributed seat locks (redis hold strategy) — open-source Redis fork |
+| Redpanda | 26.3 | Kafka API compatible broker: `payment.commands`, `payment.events` (+ `.retry` / `.dlq` topics per consumer group), `booking.seat-events` |
 
 Each service owns its database (`booking`, `payment`) on the same Postgres instance; no service reads another's tables.
 
 ## Service internals
 
-Both services follow a **hexagonal (ports & adapters)** layout. booking:
+booking and payment follow a **hexagonal (ports & adapters)** layout. booking:
 
 ```
 services/booking/
@@ -85,11 +93,10 @@ services/booking/
     ├── app/                 # use cases + ports (interfaces they depend on)
     ├── adapter/
     │   ├── httpapi/         # HTTP handlers, middleware, RFC 9457 errors, Swagger UI
-    │   ├── postgres/        # repositories (sqlc + pgx), outbox-backed PaymentEvents
-    │   ├── messaging/       # commands ← Kafka, events → outbox, unit of work, error mapping
-    │   ├── valkey/          # distributed seat lock (Lua scripts, fencing tokens)
-    │   ├── authn/           # argon2id password hashing, JWT access tokens
-    │   ├── messaging/       # payment commands → outbox, payment events ← Kafka (proto JSON)
+    │   ├── postgres/        # repositories (sqlc + pgx), unit of work; seat writes publish seat events
+    │   ├── valkey/          # Lua scripts: seat lock (fencing tokens), waiting room, rate limiter
+    │   ├── authn/           # argon2id password hashing, JWT access tokens, admission tokens
+    │   ├── messaging/       # payment commands + seat events → outbox, payment events ← Kafka (proto JSON)
     │   └── paymentgrpc/     # gRPC client of payment: GetPayment for timed-out saga steps
     ├── config/              # environment configuration
     └── server/              # wires the API (server.go) and the worker (worker.go); shared by main and e2e tests
@@ -114,6 +121,20 @@ services/payment/
     └── server/              # gRPC server wiring, worker wiring, admin handler
 ```
 
+realtime has no database and no use cases — it moves messages from Kafka to sockets:
+
+```
+services/realtime/
+├── cmd/api/                 # entrypoint: tail reader, servers, shutdown (1001 to every client)
+└── internal/
+    ├── feed/                # Kafka (booking.seat-events) → client JSON → hub
+    ├── hub/                 # in-memory fan-out by event, bounded buffer per subscriber
+    ├── ws/                  # WebSocket handler: ping/pong, write timeout, connection limit
+    ├── config/
+    ├── server/              # wiring + Prometheus metrics; shared by main and e2e tests
+    └── e2e/                 # two replicas + Redpanda
+```
+
 Dependency rule: `adapter → app → domain`. `domain` imports no infrastructure; `app` only knows the interfaces in `app/ports.go`.
 
 | Layer | Owns | Example |
@@ -125,7 +146,7 @@ Dependency rule: `adapter → app → domain`. `domain` imports no infrastructur
 ### Errors
 
 Domain and app code return `*domain.Error` with a kind (`validation`, `not_found`, `conflict`, `unauthenticated`, `forbidden`,
-`unprocessable`). booking's HTTP adapter maps the kind to a status code and renders an RFC 9457 problem;
+`unprocessable`, `unavailable`). booking's HTTP adapter maps the kind to a status code and renders an RFC 9457 problem;
 payment's gRPC adapter maps its kinds to gRPC codes. Any other error becomes a generic 500 / `INTERNAL` and is logged with the request ID —
 internal details never reach clients.
 
@@ -150,6 +171,8 @@ users ─┬──< refresh_tokens            venues ──< events ──< seat
               └──── order_sagas (1:1, checkout saga state)
 
 outbox_messages (messages to publish)     inbox_messages (consumed message IDs)
+
+Valkey (not durable state): waiting rooms {event}:queue/seq/state, rate-limit buckets per user, seat locks
 ```
 
 | Table | Notes |
@@ -157,8 +180,8 @@ outbox_messages (messages to publish)     inbox_messages (consumed message IDs)
 | `users` | Lower-cased unique email, argon2id hash, role `user`/`admin` |
 | `refresh_tokens` | SHA-256 of the token only; `family_id` = one login session; `replaced_by` links rotations |
 | `venues` | Name, address |
-| `events` | `draft`/`published`/`cancelled`, ISO 4217 currency, `CHECK (ends_at > starts_at)`, index `(status, starts_at, id)` for keyset pagination |
-| `seats` | Price in minor units, status `available`/`held`/`sold`, unique `(event_id, section, row_label, number)`; `order_id` + `held_until` = current holder/owner |
+| `events` | `draft`/`published`/`cancelled`, ISO 4217 currency, `waiting_room` (flash sale), `CHECK (ends_at > starts_at)`, index `(status, starts_at, id)` for keyset pagination |
+| `seats` | Price in minor units, status `available`/`held`/`sold`, unique `(event_id, section, row_label, number)`; `order_id` + `held_until` = current holder/owner; `version` +1 on every status change (realtime merge) |
 | `orders` | `pending`/`confirming`/`confirmed`/`failed`/`cancelled`/`expired`, `failure_reason`, `expires_at` (end of hold), unique `(user_id, idempotency_key)` |
 | `order_items` | Seats of an order with the price captured at hold time |
 | `order_sagas` | Checkout saga: `awaiting_payment` → `completed`/`aborted`, or `compensating` → `compensated`; `attempts`, `deadline_at` |
@@ -223,6 +246,30 @@ compensating: PaymentRefunded | PaymentFailed ─▶ compensated · timeout ─�
 Every step is one local transaction; messages go through the outbox, so a crash at any point leaves either the old or the new state, never half.
 Details: [payments.md](payments.md#checkout-saga), [ADR-0011](adr/0011-checkout-saga-orchestration.md), [ADR-0012](adr/0012-kafka-consumer-delivery.md).
 
+### Live seat map
+
+```
+any seat status change (hold · sell · release), in its own transaction:
+  UPDATE seats … version = version + 1 RETURNING ─▶ outbox SeatsChanged (key = event_id) ─▶ COMMIT
+booking relay ─▶ booking.seat-events ─▶ every realtime replica (tail reader, all partitions) ─▶ hub[event] ─▶ each client's buffer ─▶ WebSocket
+browser: connect ─▶ "subscribed" ─▶ GET seat map (with versions) ─▶ apply updates whose version is newer
+```
+
+`seatRepo` is the only code that writes seat statuses, and it publishes every change in the same transaction — no use case can forget.
+A client that falls behind (buffer full) is disconnected and reloads; see [realtime.md](realtime.md), [ADR-0013](adr/0013-realtime-seat-map.md).
+
+### Flash sale (waiting room)
+
+```
+POST /v1/events/{id}/queue ─▶ Valkey Lua: join (keeps place) + admit WAITING_ROOM_BATCH per WAITING_ROOM_INTERVAL
+   waiting  ─▶ 200 {position, estimated_wait_seconds} + Retry-After ─▶ poll GET …/queue
+   admitted ─▶ 200 {admission_token} (HS256, user + event, 10 min)
+POST /v1/orders + Admission-Token ─▶ verify signature only (no I/O) ─▶ seat hold as above
+```
+
+Buyer writes (place order, confirm, cancel, join queue) also pass a per-user token bucket in Valkey (429 when empty; fails open).
+Details: [realtime.md](realtime.md#flash-sales), [ADR-0014](adr/0014-flash-sale-waiting-room-rate-limit.md).
+
 ### Event lifecycle
 
 ```
@@ -234,7 +281,9 @@ Non-admins only ever see `published` events; anything else returns 404 so drafts
 
 ### Request handling
 
-`requestID → traceRequests → accessLog → recoverer → securityHeaders → authenticate → router → handler`
+`requestID → traceRequests → accessLog → recoverer → securityHeaders → authenticate → router → [rate limit] → handler`
+
+The rate limit wraps only the buyer write routes; it needs the authenticated user, so it runs after `authenticate`.
 
 Every log line written with the request context includes `request_id` (also returned in the `X-Request-ID` header and in error bodies)
 and `trace_id`/`span_id`. `traceRequests` starts an OpenTelemetry server span (continuing an incoming W3C `traceparent`) and returns its
@@ -253,6 +302,9 @@ in metadata `x-request-id`.
 booking, on `SIGTERM`/`SIGINT`: `/readyz` starts returning 503 → wait `HTTP_SHUTDOWN_DELAY` (lets a load balancer stop routing) → `Server.Shutdown` waits for in-flight requests up to `HTTP_SHUTDOWN_TIMEOUT` → DB pool closes.
 
 payment: the gRPC health service reports `NOT_SERVING` → wait `SHUTDOWN_DELAY` → `GracefulStop` (in-flight calls finish) bounded by `SHUTDOWN_TIMEOUT`, then `Stop`.
+
+realtime: stops accepting connections (503), sends **1001 going away** to every client (they reconnect to another replica and reload),
+waits for them up to `SHUTDOWN_TIMEOUT` — `http.Server.Shutdown` does not track hijacked WebSocket connections, the handler does.
 
 workers: every job finishes its current round or message; consumers commit only fully handled batches and leave the group, so their
 partitions move to another replica at once (a crashed consumer is replaced after the 10s session timeout).
@@ -273,3 +325,5 @@ partitions move to another replica at once (a crashed consumer is replaced after
 | [0010](adr/0010-transactional-outbox.md) | Publish events with a transactional outbox + relay, never directly to Kafka | Accepted |
 | [0011](adr/0011-checkout-saga-orchestration.md) | Checkout is a saga orchestrated by booking; payment talks over Kafka | Accepted |
 | [0012](adr/0012-kafka-consumer-delivery.md) | At-least-once idempotent consumers, retry topic + DLQ, partition key = order_id | Accepted |
+| [0013](adr/0013-realtime-seat-map.md) | Realtime seat map: separate service, WebSocket, fan-out with a Kafka tail reader, per-seat versions | Accepted |
+| [0014](adr/0014-flash-sale-waiting-room-rate-limit.md) | Flash sales: Valkey waiting room with lazy windowed admission, HMAC admission tokens, token-bucket rate limit | Accepted |

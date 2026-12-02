@@ -3,7 +3,9 @@ go 1.27.4
 use (
 	./gen/go
 	./loadtest/sagachaos
+	./loadtest/wsfanout
 	./pkg
 	./services/booking
 	./services/payment
+	./services/realtime
 )

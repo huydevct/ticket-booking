@@ -84,7 +84,7 @@ func KafkaConfig(c config.Kafka) kafkax.Config {
 }
 
 // Topics are the topics booking produces to; they are created at start-up if missing.
-var Topics = []string{messaging.TopicPaymentCommands, messaging.TopicPaymentEvents}
+var Topics = []string{messaging.TopicPaymentCommands, messaging.TopicPaymentEvents, messaging.TopicSeatEvents}
 
 // Run runs every job until ctx is cancelled. The jobs are independent: one failing (e.g. Kafka
 // down) does not stop the others — expiring holds keeps working without Kafka. A failed job is

@@ -96,6 +96,12 @@ func newEnv(t *testing.T) *env {
 // newEnvWithStrategy starts the app with the given seat hold strategy on an empty database.
 func newEnvWithStrategy(t *testing.T, strategy string) *env {
 	t.Helper()
+	return newEnvWith(t, func(c *config.Config) { c.Orders.HoldStrategy = strategy })
+}
+
+// newEnvWith starts the API with the test configuration changed by mod.
+func newEnvWith(t *testing.T, mod func(*config.Config)) *env {
+	t.Helper()
 	if err := testDB.Reset(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -112,9 +118,12 @@ func newEnvWithStrategy(t *testing.T, strategy string) *env {
 			AccessTokenTTL:  15 * time.Minute,
 			RefreshTokenTTL: 24 * time.Hour,
 		},
-		Orders: config.Orders{HoldStrategy: strategy, HoldTTL: 10 * time.Minute, SeatLockTTL: 5 * time.Second},
-		Saga:   sagaCfg,
+		Orders:      config.Orders{HoldStrategy: app.StrategyConditional, HoldTTL: 10 * time.Minute, SeatLockTTL: 5 * time.Second},
+		Saga:        sagaCfg,
+		WaitingRoom: config.WaitingRoom{Batch: 2, Interval: time.Second, AdmissionTTL: 10 * time.Minute},
+		// RateLimit stays disabled: tests drive many requests per user. flashsale_test enables it.
 	}
+	mod(&cfg)
 	srv, err := server.New(server.Deps{
 		Config: cfg, Pool: testDB.Pool, Valkey: testValkey.Client, Clock: clk,
 		Logger:         slog.New(slog.DiscardHandler),

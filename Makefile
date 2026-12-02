@@ -127,7 +127,7 @@ db-create: ## Create the service database if missing (make db-create SERVICE=pay
 SERVICE_ENV := services/$(SERVICE)/.env
 
 .PHONY: run
-run: ## Run a service API with services/<svc>/.env (make run SERVICE=booking)
+run: ## Run a service API with services/<svc>/.env (make run SERVICE=booking|payment|realtime)
 	@test -f $(SERVICE_ENV) || (echo "missing $(SERVICE_ENV) — run: cp $(SERVICE_ENV).example $(SERVICE_ENV)" && exit 1)
 	set -a && . ./$(SERVICE_ENV) && set +a && go run ./services/$(SERVICE)/cmd/api
 
@@ -243,6 +243,11 @@ chaos-saga: ## Kill payment mid-checkout, restart it, verify consistency (uses i
 	cd loadtest/sagachaos && go run . -root $(CURDIR) -down 5s $(ARGS)
 	@echo "==> scenario 2: long outage — the saga gives up: orders fail, charges are refunded"
 	cd loadtest/sagachaos && go run . -root $(CURDIR) -down 40s $(ARGS)
+
+.PHONY: ws-fanout
+ws-fanout: ## Realtime: memory of N WebSocket connections + fan-out latency of one update (needs `make up`; ARGS="-conns 10000")
+	$(MAKE) build-bin SERVICE=realtime
+	cd loadtest/wsfanout && go run . -root $(CURDIR) $(ARGS)
 
 .PHONY: run-worker
 run-worker: ## Run the background worker with services/<svc>/.env

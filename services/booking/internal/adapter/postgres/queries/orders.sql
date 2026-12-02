@@ -41,8 +41,9 @@ SELECT * FROM order_items WHERE order_id = $1 ORDER BY seat_id;
 -- Strategy "conditional": one atomic UPDATE. Under READ COMMITTED, a concurrent writer makes this
 -- statement wait for the row lock and then re-check the WHERE clause on the new row version,
 -- so only one transaction can win a seat.
+-- Every status change increments version (seat events, ADR-0013).
 UPDATE seats
-SET status = 'held', order_id = @order_id, held_until = @held_until
+SET status = 'held', order_id = @order_id, held_until = @held_until, version = version + 1
 WHERE event_id = @event_id
   AND id = ANY (@seat_ids::uuid[])
   AND (status = 'available' OR (status = 'held' AND held_until <= @now))
@@ -66,20 +67,22 @@ ORDER BY id;
 -- whose lock expired and was taken over by someone else cannot overwrite the newer hold.
 UPDATE seats
 SET status = 'held', order_id = @order_id, held_until = @held_until,
-    fence_token = GREATEST(fence_token, @fence::bigint)
+    fence_token = GREATEST(fence_token, @fence::bigint), version = version + 1
 WHERE id = ANY (@seat_ids::uuid[])
   AND (@fence::bigint = 0 OR fence_token < @fence::bigint)
-RETURNING id;
+RETURNING id, event_id, status, version;
 
--- name: SellOrderSeats :execrows
+-- name: SellOrderSeats :many
 UPDATE seats
-SET status = 'sold', held_until = NULL
-WHERE order_id = @order_id AND status = 'held';
+SET status = 'sold', held_until = NULL, version = version + 1
+WHERE order_id = @order_id AND status = 'held'
+RETURNING id, event_id, status, version;
 
--- name: ReleaseOrderSeats :execrows
+-- name: ReleaseOrderSeats :many
 UPDATE seats
-SET status = 'available', order_id = NULL, held_until = NULL
-WHERE order_id = @order_id AND status = 'held';
+SET status = 'available', order_id = NULL, held_until = NULL, version = version + 1
+WHERE order_id = @order_id AND status = 'held'
+RETURNING id, event_id, status, version;
 
 -- name: ExtendOrderHold :execrows
 -- The payment saga keeps the seats held while it runs (lazy reclaim respects held_until).

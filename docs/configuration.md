@@ -58,10 +58,15 @@ Override on the command line: `make migrate-up SERVICE=payment DB_URL=postgres:/
 | `DOCS_ENABLED` | `true` | | Serve Swagger UI at `/docs` and the spec at `/openapi.yaml` |
 | `HOLD_STRATEGY` | `conditional` | | How concurrent holds on a seat are serialized: `conditional`, `pessimistic` or `redis` ([ADR-0005](adr/0005-seat-hold-strategy.md)) |
 | `ORDER_HOLD_TTL` | `10m` | | How long placed orders hold their seats |
-| `VALKEY_URL` | — | for `redis` | `redis://host:port/db`. When set, the API connects at start-up and `/readyz` also pings Valkey. Removed from the environment after reading |
+| `VALKEY_URL` | — | for `redis` | `redis://host:port/db`. Needed for `HOLD_STRATEGY=redis`, waiting rooms and rate limiting; without it waiting rooms answer 503 and nothing is rate limited (a WARN at start-up). `/readyz` pings Valkey only with the `redis` strategy. Removed from the environment after reading |
 | `SEAT_LOCK_TTL` | `5s` | | Lifetime of a Valkey seat lock (`redis` strategy); only bounds how long a crashed client blocks seats |
 | `SAGA_STEP_TIMEOUT` | `30s` | | How long a checkout saga step waits for payment before acting (ask payment, re-send, compensate). Also used by the worker |
 | `SAGA_MAX_ATTEMPTS` | `3` | | Charge attempts before the saga gives up (1–20). Confirm extends the hold to `SAGA_STEP_TIMEOUT × (SAGA_MAX_ATTEMPTS + 1)`. Must match the worker |
+| `WAITING_ROOM_BATCH` | `50` | | Flash sales: buyers admitted per window ([realtime.md › Flash sales](realtime.md#flash-sales)) |
+| `WAITING_ROOM_INTERVAL` | `1s` | | Length of an admission window (so the default admits 50 buyers/s per event) |
+| `ADMISSION_TOKEN_TTL` | `10m` | | Validity of an admission token; an admitted buyer gets a new one by asking the queue again |
+| `RATE_LIMIT_PER_SECOND` | `2` | | Per-user token bucket refill rate for place order, confirm, cancel, join queue |
+| `RATE_LIMIT_BURST` | `10` | | Bucket size (requests allowed at once). `0` disables rate limiting |
 
 The API no longer talks to the payment service: confirm writes a command to the outbox and the worker does the rest.
 
@@ -78,13 +83,32 @@ Reads the same `services/booking/.env` with `make run-worker`. Jobs: expire hold
 | `WORKER_ADMIN_ADDR` | `:9093` | | HTTP `/metrics`, `/healthz`, `/readyz` (database + Kafka reachable) |
 | `SAGA_STEP_TIMEOUT`, `SAGA_MAX_ATTEMPTS` | `30s`, `3` | | As for the API — keep them equal |
 | `KAFKA_BROKERS` | — | ✅ | Comma-separated seed brokers, e.g. `localhost:19092` |
-| `KAFKA_TOPIC_PARTITIONS` | `3` | | Partitions of topics the worker creates at start-up (`payment.commands`, `payment.events`, retry/DLQ topics) |
+| `KAFKA_TOPIC_PARTITIONS` | `3` | | Partitions of topics the worker creates at start-up (`payment.commands`, `payment.events`, `booking.seat-events`, retry/DLQ topics) |
 | `KAFKA_CONSUMER_MAX_ATTEMPTS` | `5` | | Deliveries of a failing message (first + retries) before the dead-letter topic |
 | `KAFKA_CONSUMER_RETRY_DELAY` | `5s` | | How long a failed message waits in the retry topic |
 | `OUTBOX_POLL_INTERVAL` | `200ms` | | How often the relay looks for new outbox rows (when idle) |
 | `OUTBOX_BATCH_SIZE` | `100` | | Rows published per relay transaction (1–10000) |
 | `PAYMENT_ADDR` | — | | Optional gRPC address of payment (`localhost:9090`). When set, a timed-out saga step first asks `GetPayment` instead of blindly re-sending |
 | `INTERNAL_AUTH_SECRET` | — | with `PAYMENT_ADDR` | HMAC key for service tokens, **≥ 32 bytes**, same value as in the payment service. Removed from the environment after reading |
+| `LOG_LEVEL` | `info` | | |
+
+### realtime service
+
+`services/realtime/.env` (copy from `.env.example`), `make run SERVICE=realtime`. No database.
+
+| Variable | Default | Required | Description |
+|---|---|---|---|
+| `KAFKA_BROKERS` | — | ✅ | Comma-separated seed brokers, e.g. `localhost:19092` |
+| `SEAT_EVENTS_TOPIC` | `booking.seat-events` | | Topic to fan out (created at start-up if missing) |
+| `HTTP_ADDR` | `:8085` | | WebSocket endpoint `GET /v1/events/{id}/seats/live` (+ `/healthz`) |
+| `ADMIN_ADDR` | `:9094` | | `/metrics`, `/healthz`, `/readyz` (Kafka reachable) |
+| `WS_CLIENT_BUFFER` | `64` | | Messages queued per client; a client further behind is disconnected (backpressure) |
+| `WS_PING_INTERVAL` | `20s` | | Ping period |
+| `WS_PING_TIMEOUT` | `10s` | | A pong must arrive within this (shorter than the interval), or the connection is closed |
+| `WS_WRITE_TIMEOUT` | `5s` | | Max time to write one message |
+| `WS_MAX_CONNECTIONS` | `10000` | | Above this, new connections get 503 (≈ 34 KiB RSS per connection, [realtime.md](realtime.md#capacity)) |
+| `WS_ALLOWED_ORIGINS` | — | | Browser origins (host patterns, comma-separated, e.g. `tickets.example.com,localhost:*`) allowed besides the service's own. Clients without `Origin` (not browsers) are always allowed |
+| `SHUTDOWN_TIMEOUT` | `10s` | | After SIGTERM: time for clients to receive 1001 and disconnect |
 | `LOG_LEVEL` | `info` | | |
 
 ### payment API (`cmd/api`)
@@ -151,6 +175,8 @@ Same `.env`, `make run-mockbank`. Faults can also be changed at runtime with `PU
 | 9091 | payment API admin (`/metrics`, `/healthz`, `/readyz`) |
 | 9092 | payment worker admin |
 | 9093 | booking worker admin |
+| 8085 | realtime WebSocket |
+| 9094 | realtime admin |
 | 9200 | mock bank |
 | 5432, 16379, 19092, 8080 | Postgres, Valkey, Redpanda, Redpanda Console |
 
@@ -159,7 +185,14 @@ Durations use Go syntax: `300ms`, `15s`, `10m`, `720h`.
 ## Load test
 
 `loadtest/run.sh` (used by `make loadtest`) reads `USERS` (default 5000), `SEATS` (100), `DB_CONNS` (20) and `K6_IMAGE` (`grafana/k6:1.8.3`).
-The load test only places orders, so it needs neither the worker, Kafka nor the payment service.
+The load test only places orders, so it needs neither the worker, Kafka nor the payment service. It runs the API with
+`RATE_LIMIT_BURST=0` (rate limiting off): it measures the hold strategies, not the limiter.
+
+## Realtime fan-out test
+
+`make ws-fanout ARGS="-conns 10000"` ([development.md](development.md#realtime-fan-out-test)) starts `dist/realtime-api` on port **18085**
+(admin 19085) against the local Redpanda with its own topic. Flags: `-conns` (10000), `-dialers` (200 concurrent dials), `-brokers`
+(`localhost:19092`), `-port`.
 
 ## Chaos test
 

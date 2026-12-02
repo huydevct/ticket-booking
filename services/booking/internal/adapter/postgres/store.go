@@ -52,6 +52,7 @@ func NewStore(pool *pgxpool.Pool, now func() time.Time) *Store {
 func (s *Store) Repos() app.Repositories {
 	r := newRepos(sqlcgen.New(s.pool))
 	r.PaymentCommands, r.Inbox = noTx{}, noTx{}
+	r.Seats = seatRepo{q: sqlcgen.New(s.pool), events: noTx{}}
 	return r
 }
 
@@ -61,6 +62,7 @@ func (s *Store) Do(ctx context.Context, fn func(ctx context.Context, repos app.R
 		r := newRepos(sqlcgen.New(tx))
 		r.PaymentCommands = messaging.NewCommandWriter(s.outbox, tx)
 		r.Inbox = inbox{db: tx, now: s.outbox.Now}
+		r.Seats = seatRepo{q: sqlcgen.New(tx), events: messaging.NewSeatEventWriter(s.outbox, tx)}
 		return fn(ctx, r)
 	})
 }
@@ -71,7 +73,7 @@ func newRepos(q *sqlcgen.Queries) app.Repositories {
 		RefreshTokens: refreshTokenRepo{q},
 		Venues:        venueRepo{q},
 		Events:        eventRepo{q},
-		Seats:         seatRepo{q},
+		Seats:         seatRepo{q: q, events: noTx{}},
 		Orders:        orderRepo{q},
 		Sagas:         sagaRepo{q},
 	}
@@ -84,7 +86,17 @@ var errNoTx = errors.New("outbox and inbox can only be used inside a transaction
 
 func (noTx) RequestCharge(context.Context, domain.Order) error         { return errNoTx }
 func (noTx) RequestRefund(context.Context, domain.Order, string) error { return errNoTx }
-func (noTx) Claim(context.Context, string, string) (bool, error)       { return false, errNoTx }
+
+// Publish refuses seat status changes outside a transaction: their event could not be published
+// atomically with them.
+func (noTx) Publish(_ context.Context, changes []domain.SeatState) error {
+	if len(changes) == 0 {
+		return nil
+	}
+	return errNoTx
+}
+
+func (noTx) Claim(context.Context, string, string) (bool, error) { return false, errNoTx }
 
 // PostgreSQL error codes, see https://www.postgresql.org/docs/current/errcodes-appendix.html
 const (

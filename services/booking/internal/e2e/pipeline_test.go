@@ -8,7 +8,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
+	"google.golang.org/protobuf/encoding/protojson"
 
+	bookingv1 "github.com/huydevct/ticket-booking/gen/go/booking/v1"
 	"github.com/huydevct/ticket-booking/pkg/kafkax"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/messaging"
 	"github.com/huydevct/ticket-booking/services/booking/internal/config"
@@ -88,6 +90,23 @@ func TestCheckoutThroughKafka(t *testing.T) {
 	if st := e.seatStatus(eventID); st[seats[0]] != "sold" {
 		t.Fatalf("seat = %s", st[seats[0]])
 	}
+	// Every seat status change was published for the realtime service, keyed by event, in order:
+	// held (order placed), then sold (payment succeeded), with increasing versions.
+	seatEvents, err := testKafka.ReadAll(ctx, messaging.TopicSeatEvents, 2, 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"held", "sold"} {
+		var m bookingv1.SeatsChanged
+		if err := protojson.Unmarshal(seatEvents[i].Payload, &m); err != nil {
+			t.Fatal(err)
+		}
+		if seatEvents[i].Key != eventID || seatEvents[i].Type != "booking.v1.SeatsChanged" || len(m.GetSeats()) != 1 ||
+			m.GetSeats()[0].GetSeatId() != seats[0] || m.GetSeats()[0].GetStatus() != want || m.GetSeats()[0].GetVersion() != int64(i+1) {
+			t.Fatalf("seat event %d = %+v %v, want %s v%d", i, seatEvents[i], &m, want, i+1)
+		}
+	}
+
 	waitFor(t, 10*time.Second, "event recorded once in the inbox", func() bool {
 		var n int
 		_ = testDB.Pool.QueryRow(ctx, `SELECT count(*) FROM inbox_messages WHERE message_id = $1`, ev.ID).Scan(&n)

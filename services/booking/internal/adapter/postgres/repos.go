@@ -134,7 +134,7 @@ func (r eventRepo) Create(ctx context.Context, e domain.Event) error {
 	return mapErr(r.q.CreateEvent(ctx, sqlcgen.CreateEventParams{
 		ID: e.ID, VenueID: e.VenueID, Name: e.Name, Description: e.Description,
 		StartsAt: e.StartsAt, EndsAt: e.EndsAt, Currency: e.Currency, Status: string(e.Status),
-		PublishedAt: e.PublishedAt, CreatedAt: e.CreatedAt, UpdatedAt: e.UpdatedAt,
+		PublishedAt: e.PublishedAt, WaitingRoom: e.WaitingRoom, CreatedAt: e.CreatedAt, UpdatedAt: e.UpdatedAt,
 	}), "event")
 }
 
@@ -157,7 +157,7 @@ func (r eventRepo) GetForUpdate(ctx context.Context, id uuid.UUID) (domain.Event
 func (r eventRepo) Update(ctx context.Context, e domain.Event) error {
 	return mapErr(r.q.UpdateEvent(ctx, sqlcgen.UpdateEventParams{
 		ID: e.ID, Name: e.Name, Description: e.Description, StartsAt: e.StartsAt, EndsAt: e.EndsAt,
-		Status: string(e.Status), PublishedAt: e.PublishedAt, UpdatedAt: e.UpdatedAt,
+		Status: string(e.Status), PublishedAt: e.PublishedAt, WaitingRoom: e.WaitingRoom, UpdatedAt: e.UpdatedAt,
 	}), "event")
 }
 
@@ -185,13 +185,24 @@ func toEvent(r sqlcgen.Event) domain.Event {
 	return domain.Event{
 		ID: r.ID, VenueID: r.VenueID, Name: r.Name, Description: r.Description,
 		StartsAt: r.StartsAt, EndsAt: r.EndsAt, Currency: r.Currency, Status: domain.EventStatus(r.Status),
-		PublishedAt: r.PublishedAt, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+		PublishedAt: r.PublishedAt, WaitingRoom: r.WaitingRoom, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
 	}
 }
 
 // ---- seats ----
 
-type seatRepo struct{ q *sqlcgen.Queries }
+// seatRepo publishes every seat status change it makes (seat events for the realtime service,
+// ADR-0013) through events, in the same transaction. Doing it here — the only place that writes
+// seat statuses — means no use case can change a seat and forget to announce it.
+type seatRepo struct {
+	q      *sqlcgen.Queries
+	events seatEvents
+}
+
+// seatEvents publishes seat status changes.
+type seatEvents interface {
+	Publish(ctx context.Context, changes []domain.SeatState) error
+}
 
 func (r seatRepo) CreateMany(ctx context.Context, seats []domain.Seat) error {
 	params := make([]sqlcgen.CreateSeatsParams, len(seats))
@@ -221,7 +232,7 @@ func toSeats(rows []sqlcgen.Seat) []domain.Seat {
 		out[i] = domain.Seat{
 			ID: row.ID, EventID: row.EventID, Section: row.Section, Row: row.RowLabel, Number: int(row.Number),
 			PriceAmount: row.PriceAmount, Status: domain.SeatStatus(row.Status),
-			OrderID: row.OrderID, HeldUntil: row.HeldUntil, CreatedAt: row.CreatedAt,
+			OrderID: row.OrderID, HeldUntil: row.HeldUntil, Version: row.Version, CreatedAt: row.CreatedAt,
 		}
 	}
 	return out
@@ -241,7 +252,12 @@ func (r seatRepo) HoldConditional(ctx context.Context, req app.HoldRequest) ([]d
 	if err != nil {
 		return nil, mapErr(err, "seat")
 	}
-	return toSeats(rows), nil
+	seats := toSeats(rows)
+	changes := make([]domain.SeatState, len(seats))
+	for i, s := range seats {
+		changes[i] = domain.SeatState{SeatID: s.ID, EventID: s.EventID, Status: s.Status, Version: s.Version}
+	}
+	return seats, r.events.Publish(ctx, changes)
 }
 
 func (r seatRepo) LockForUpdate(ctx context.Context, eventID uuid.UUID, seatIDs []uuid.UUID) ([]domain.Seat, error) {
@@ -261,20 +277,47 @@ func (r seatRepo) GetByIDs(ctx context.Context, eventID uuid.UUID, seatIDs []uui
 }
 
 func (r seatRepo) MarkHeld(ctx context.Context, req app.HoldRequest) ([]uuid.UUID, error) {
-	ids, err := r.q.MarkSeatsHeld(ctx, sqlcgen.MarkSeatsHeldParams{
+	rows, err := r.q.MarkSeatsHeld(ctx, sqlcgen.MarkSeatsHeldParams{
 		OrderID: &req.OrderID, HeldUntil: &req.HeldUntil, Fence: req.Fence, SeatIds: req.SeatIDs,
 	})
-	return ids, mapErr(err, "seat")
+	if err != nil {
+		return nil, mapErr(err, "seat")
+	}
+	ids := make([]uuid.UUID, len(rows))
+	changes := make([]domain.SeatState, len(rows))
+	for i, row := range rows {
+		ids[i] = row.ID
+		changes[i] = seatState(row.ID, row.EventID, row.Status, row.Version)
+	}
+	return ids, r.events.Publish(ctx, changes)
 }
 
 func (r seatRepo) SellOrderSeats(ctx context.Context, orderID uuid.UUID) (int, error) {
-	n, err := r.q.SellOrderSeats(ctx, &orderID)
-	return int(n), mapErr(err, "seat")
+	rows, err := r.q.SellOrderSeats(ctx, &orderID)
+	if err != nil {
+		return 0, mapErr(err, "seat")
+	}
+	changes := make([]domain.SeatState, len(rows))
+	for i, row := range rows {
+		changes[i] = seatState(row.ID, row.EventID, row.Status, row.Version)
+	}
+	return len(rows), r.events.Publish(ctx, changes)
 }
 
 func (r seatRepo) ReleaseOrderSeats(ctx context.Context, orderID uuid.UUID) (int, error) {
-	n, err := r.q.ReleaseOrderSeats(ctx, &orderID)
-	return int(n), mapErr(err, "seat")
+	rows, err := r.q.ReleaseOrderSeats(ctx, &orderID)
+	if err != nil {
+		return 0, mapErr(err, "seat")
+	}
+	changes := make([]domain.SeatState, len(rows))
+	for i, row := range rows {
+		changes[i] = seatState(row.ID, row.EventID, row.Status, row.Version)
+	}
+	return len(rows), r.events.Publish(ctx, changes)
+}
+
+func seatState(id, eventID uuid.UUID, status string, version int64) domain.SeatState {
+	return domain.SeatState{SeatID: id, EventID: eventID, Status: domain.SeatStatus(status), Version: version}
 }
 
 func (r seatRepo) ExtendOrderHold(ctx context.Context, orderID uuid.UUID, until time.Time) (int, error) {

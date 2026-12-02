@@ -22,6 +22,7 @@ type Event struct {
 	PublishedAt *time.Time
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
+	WaitingRoom bool
 }
 
 type InboxMessage struct {
@@ -97,6 +98,7 @@ type Seat struct {
 	OrderID     *uuid.UUID
 	HeldUntil   *time.Time
 	FenceToken  int64
+	Version     int64
 }
 
 type User struct {

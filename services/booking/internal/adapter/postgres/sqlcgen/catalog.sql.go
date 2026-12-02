@@ -25,8 +25,8 @@ func (q *Queries) CountSeatsByEvent(ctx context.Context, eventID uuid.UUID) (int
 
 const createEvent = `-- name: CreateEvent :exec
 INSERT INTO events (id, venue_id, name, description, starts_at, ends_at, currency, status,
-                    published_at, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                    published_at, waiting_room, created_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 `
 
 type CreateEventParams struct {
@@ -39,6 +39,7 @@ type CreateEventParams struct {
 	Currency    string
 	Status      string
 	PublishedAt *time.Time
+	WaitingRoom bool
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 }
@@ -54,6 +55,7 @@ func (q *Queries) CreateEvent(ctx context.Context, arg CreateEventParams) error 
 		arg.Currency,
 		arg.Status,
 		arg.PublishedAt,
+		arg.WaitingRoom,
 		arg.CreatedAt,
 		arg.UpdatedAt,
 	)
@@ -96,7 +98,7 @@ func (q *Queries) CreateVenue(ctx context.Context, arg CreateVenueParams) error 
 }
 
 const getEvent = `-- name: GetEvent :one
-SELECT id, venue_id, name, description, starts_at, ends_at, currency, status, published_at, created_at, updated_at FROM events WHERE id = $1
+SELECT id, venue_id, name, description, starts_at, ends_at, currency, status, published_at, created_at, updated_at, waiting_room FROM events WHERE id = $1
 `
 
 func (q *Queries) GetEvent(ctx context.Context, id uuid.UUID) (Event, error) {
@@ -114,12 +116,13 @@ func (q *Queries) GetEvent(ctx context.Context, id uuid.UUID) (Event, error) {
 		&i.PublishedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.WaitingRoom,
 	)
 	return i, err
 }
 
 const getEventForUpdate = `-- name: GetEventForUpdate :one
-SELECT id, venue_id, name, description, starts_at, ends_at, currency, status, published_at, created_at, updated_at FROM events WHERE id = $1 FOR UPDATE
+SELECT id, venue_id, name, description, starts_at, ends_at, currency, status, published_at, created_at, updated_at, waiting_room FROM events WHERE id = $1 FOR UPDATE
 `
 
 func (q *Queries) GetEventForUpdate(ctx context.Context, id uuid.UUID) (Event, error) {
@@ -137,6 +140,7 @@ func (q *Queries) GetEventForUpdate(ctx context.Context, id uuid.UUID) (Event, e
 		&i.PublishedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.WaitingRoom,
 	)
 	return i, err
 }
@@ -159,7 +163,7 @@ func (q *Queries) GetVenue(ctx context.Context, id uuid.UUID) (Venue, error) {
 }
 
 const listEvents = `-- name: ListEvents :many
-SELECT id, venue_id, name, description, starts_at, ends_at, currency, status, published_at, created_at, updated_at FROM events
+SELECT id, venue_id, name, description, starts_at, ends_at, currency, status, published_at, created_at, updated_at, waiting_room FROM events
 WHERE status = ANY ($1::text[])
   AND ($2::timestamptz IS NULL
        OR (starts_at, id) > ($2::timestamptz, $3::uuid))
@@ -201,6 +205,7 @@ func (q *Queries) ListEvents(ctx context.Context, arg ListEventsParams) ([]Event
 			&i.PublishedAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.WaitingRoom,
 		); err != nil {
 			return nil, err
 		}
@@ -213,7 +218,7 @@ func (q *Queries) ListEvents(ctx context.Context, arg ListEventsParams) ([]Event
 }
 
 const listSeatsByEvent = `-- name: ListSeatsByEvent :many
-SELECT id, event_id, section, row_label, number, price_amount, status, created_at, order_id, held_until, fence_token FROM seats
+SELECT id, event_id, section, row_label, number, price_amount, status, created_at, order_id, held_until, fence_token, version FROM seats
 WHERE event_id = $1
 ORDER BY section, row_label, number
 `
@@ -239,6 +244,7 @@ func (q *Queries) ListSeatsByEvent(ctx context.Context, eventID uuid.UUID) ([]Se
 			&i.OrderID,
 			&i.HeldUntil,
 			&i.FenceToken,
+			&i.Version,
 		); err != nil {
 			return nil, err
 		}
@@ -297,8 +303,9 @@ SET name         = $1,
     ends_at      = $4,
     status       = $5,
     published_at = $6,
-    updated_at   = $7
-WHERE id = $8
+    waiting_room = $7,
+    updated_at   = $8
+WHERE id = $9
 `
 
 type UpdateEventParams struct {
@@ -308,6 +315,7 @@ type UpdateEventParams struct {
 	EndsAt      time.Time
 	Status      string
 	PublishedAt *time.Time
+	WaitingRoom bool
 	UpdatedAt   time.Time
 	ID          uuid.UUID
 }
@@ -320,6 +328,7 @@ func (q *Queries) UpdateEvent(ctx context.Context, arg UpdateEventParams) error 
 		arg.EndsAt,
 		arg.Status,
 		arg.PublishedAt,
+		arg.WaitingRoom,
 		arg.UpdatedAt,
 		arg.ID,
 	)

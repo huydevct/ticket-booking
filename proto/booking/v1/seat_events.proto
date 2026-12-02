@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package booking.v1;
+
+option go_package = "github.com/huydevct/ticket-booking/gen/go/booking/v1;bookingv1";
+
+// Seat events, published by booking to Kafka topic "booking.seat-events" and consumed by the realtime
+// service, which pushes them to browsers watching an event's seat map.
+//
+// Keyed by event_id: every change of one event's seats is in one partition, in commit order.
+// Payloads are protojson (field names as written here); ce_type = "booking.v1.SeatsChanged".
+
+// SeatsChanged lists seats of one event whose status changed in one database transaction
+// (an order held them, a payment sold them, a cancel/expiry/failed payment released them).
+message SeatsChanged {
+  string event_id = 1;
+  repeated SeatState seats = 2;
+}
+
+// SeatState is the new state of one seat.
+message SeatState {
+  string seat_id = 1;
+  // "available", "held" or "sold" — the same values as the REST seat map.
+  string status = 2;
+  // Incremented on every status change of the seat (seats.version). A client applies an update only
+  // if its version is higher than the one it has: updates may arrive more than once, and the REST
+  // snapshot and the stream may overlap.
+  int64 version = 3;
+}

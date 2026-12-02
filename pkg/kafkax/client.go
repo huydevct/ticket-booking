@@ -43,6 +43,25 @@ func NewProducer(c Config, opts ...kgo.Opt) (*kgo.Client, error) {
 	return cl, nil
 }
 
+// NewTailReader returns a client that reads every partition of the topics without a consumer group,
+// starting at the end. Every instance therefore receives every new record (broadcast), and nothing
+// is committed: a restarted reader simply continues from the then-latest records.
+//
+// It suits fan-out of transient notifications (the realtime service pushing seat changes to the
+// clients connected to each replica), not work that must be done exactly once per record.
+func NewTailReader(c Config, topics ...string) (*kgo.Client, error) {
+	cl, err := kgo.NewClient(append(c.baseOpts(),
+		kgo.ConsumeTopics(topics...),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()),
+		// New partitions are picked up on the next metadata refresh.
+		kgo.MetadataMaxAge(30*time.Second),
+	)...)
+	if err != nil {
+		return nil, fmt.Errorf("kafka tail reader: %w", err)
+	}
+	return cl, nil
+}
+
 // EnsureTopics creates the topics that do not exist yet. Existing topics are left unchanged.
 func EnsureTopics(ctx context.Context, c Config, topics ...string) error {
 	cl, err := kgo.NewClient(c.baseOpts()...)

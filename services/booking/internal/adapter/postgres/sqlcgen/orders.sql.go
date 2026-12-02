@@ -153,7 +153,7 @@ func (q *Queries) GetOrderForUpdate(ctx context.Context, id uuid.UUID) (Order, e
 }
 
 const getSeatsByIDs = `-- name: GetSeatsByIDs :many
-SELECT id, event_id, section, row_label, number, price_amount, status, created_at, order_id, held_until, fence_token FROM seats
+SELECT id, event_id, section, row_label, number, price_amount, status, created_at, order_id, held_until, fence_token, version FROM seats
 WHERE event_id = $1 AND id = ANY ($2::uuid[])
 ORDER BY id
 `
@@ -184,6 +184,7 @@ func (q *Queries) GetSeatsByIDs(ctx context.Context, arg GetSeatsByIDsParams) ([
 			&i.OrderID,
 			&i.HeldUntil,
 			&i.FenceToken,
+			&i.Version,
 		); err != nil {
 			return nil, err
 		}
@@ -198,11 +199,11 @@ func (q *Queries) GetSeatsByIDs(ctx context.Context, arg GetSeatsByIDsParams) ([
 const holdSeatsConditional = `-- name: HoldSeatsConditional :many
 
 UPDATE seats
-SET status = 'held', order_id = $1, held_until = $2
+SET status = 'held', order_id = $1, held_until = $2, version = version + 1
 WHERE event_id = $3
   AND id = ANY ($4::uuid[])
   AND (status = 'available' OR (status = 'held' AND held_until <= $5))
-RETURNING id, event_id, section, row_label, number, price_amount, status, created_at, order_id, held_until, fence_token
+RETURNING id, event_id, section, row_label, number, price_amount, status, created_at, order_id, held_until, fence_token, version
 `
 
 type HoldSeatsConditionalParams struct {
@@ -220,6 +221,7 @@ type HoldSeatsConditionalParams struct {
 // Strategy "conditional": one atomic UPDATE. Under READ COMMITTED, a concurrent writer makes this
 // statement wait for the row lock and then re-check the WHERE clause on the new row version,
 // so only one transaction can win a seat.
+// Every status change increments version (seat events, ADR-0013).
 func (q *Queries) HoldSeatsConditional(ctx context.Context, arg HoldSeatsConditionalParams) ([]Seat, error) {
 	rows, err := q.db.Query(ctx, holdSeatsConditional,
 		arg.OrderID,
@@ -247,6 +249,7 @@ func (q *Queries) HoldSeatsConditional(ctx context.Context, arg HoldSeatsConditi
 			&i.OrderID,
 			&i.HeldUntil,
 			&i.FenceToken,
+			&i.Version,
 		); err != nil {
 			return nil, err
 		}
@@ -330,7 +333,7 @@ func (q *Queries) ListOrderItems(ctx context.Context, orderID uuid.UUID) ([]Orde
 }
 
 const lockSeatsForUpdate = `-- name: LockSeatsForUpdate :many
-SELECT id, event_id, section, row_label, number, price_amount, status, created_at, order_id, held_until, fence_token FROM seats
+SELECT id, event_id, section, row_label, number, price_amount, status, created_at, order_id, held_until, fence_token, version FROM seats
 WHERE event_id = $1 AND id = ANY ($2::uuid[])
 ORDER BY id
 FOR UPDATE
@@ -363,6 +366,7 @@ func (q *Queries) LockSeatsForUpdate(ctx context.Context, arg LockSeatsForUpdate
 			&i.OrderID,
 			&i.HeldUntil,
 			&i.FenceToken,
+			&i.Version,
 		); err != nil {
 			return nil, err
 		}
@@ -377,10 +381,10 @@ func (q *Queries) LockSeatsForUpdate(ctx context.Context, arg LockSeatsForUpdate
 const markSeatsHeld = `-- name: MarkSeatsHeld :many
 UPDATE seats
 SET status = 'held', order_id = $1, held_until = $2,
-    fence_token = GREATEST(fence_token, $3::bigint)
+    fence_token = GREATEST(fence_token, $3::bigint), version = version + 1
 WHERE id = ANY ($4::uuid[])
   AND ($3::bigint = 0 OR fence_token < $3::bigint)
-RETURNING id
+RETURNING id, event_id, status, version
 `
 
 type MarkSeatsHeldParams struct {
@@ -390,10 +394,17 @@ type MarkSeatsHeldParams struct {
 	SeatIds   []uuid.UUID
 }
 
+type MarkSeatsHeldRow struct {
+	ID      uuid.UUID
+	EventID uuid.UUID
+	Status  string
+	Version int64
+}
+
 // Used after the caller has verified the seats (pessimistic) or holds a distributed lock (redis).
 // With a fencing token (@fence > 0), rows already written by a newer token are skipped: a client
 // whose lock expired and was taken over by someone else cannot overwrite the newer hold.
-func (q *Queries) MarkSeatsHeld(ctx context.Context, arg MarkSeatsHeldParams) ([]uuid.UUID, error) {
+func (q *Queries) MarkSeatsHeld(ctx context.Context, arg MarkSeatsHeldParams) ([]MarkSeatsHeldRow, error) {
 	rows, err := q.db.Query(ctx, markSeatsHeld,
 		arg.OrderID,
 		arg.HeldUntil,
@@ -404,13 +415,18 @@ func (q *Queries) MarkSeatsHeld(ctx context.Context, arg MarkSeatsHeldParams) ([
 		return nil, err
 	}
 	defer rows.Close()
-	items := []uuid.UUID{}
+	items := []MarkSeatsHeldRow{}
 	for rows.Next() {
-		var id uuid.UUID
-		if err := rows.Scan(&id); err != nil {
+		var i MarkSeatsHeldRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.EventID,
+			&i.Status,
+			&i.Version,
+		); err != nil {
 			return nil, err
 		}
-		items = append(items, id)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -418,32 +434,82 @@ func (q *Queries) MarkSeatsHeld(ctx context.Context, arg MarkSeatsHeldParams) ([
 	return items, nil
 }
 
-const releaseOrderSeats = `-- name: ReleaseOrderSeats :execrows
+const releaseOrderSeats = `-- name: ReleaseOrderSeats :many
 UPDATE seats
-SET status = 'available', order_id = NULL, held_until = NULL
+SET status = 'available', order_id = NULL, held_until = NULL, version = version + 1
 WHERE order_id = $1 AND status = 'held'
+RETURNING id, event_id, status, version
 `
 
-func (q *Queries) ReleaseOrderSeats(ctx context.Context, orderID *uuid.UUID) (int64, error) {
-	result, err := q.db.Exec(ctx, releaseOrderSeats, orderID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+type ReleaseOrderSeatsRow struct {
+	ID      uuid.UUID
+	EventID uuid.UUID
+	Status  string
+	Version int64
 }
 
-const sellOrderSeats = `-- name: SellOrderSeats :execrows
+func (q *Queries) ReleaseOrderSeats(ctx context.Context, orderID *uuid.UUID) ([]ReleaseOrderSeatsRow, error) {
+	rows, err := q.db.Query(ctx, releaseOrderSeats, orderID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ReleaseOrderSeatsRow{}
+	for rows.Next() {
+		var i ReleaseOrderSeatsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.EventID,
+			&i.Status,
+			&i.Version,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const sellOrderSeats = `-- name: SellOrderSeats :many
 UPDATE seats
-SET status = 'sold', held_until = NULL
+SET status = 'sold', held_until = NULL, version = version + 1
 WHERE order_id = $1 AND status = 'held'
+RETURNING id, event_id, status, version
 `
 
-func (q *Queries) SellOrderSeats(ctx context.Context, orderID *uuid.UUID) (int64, error) {
-	result, err := q.db.Exec(ctx, sellOrderSeats, orderID)
+type SellOrderSeatsRow struct {
+	ID      uuid.UUID
+	EventID uuid.UUID
+	Status  string
+	Version int64
+}
+
+func (q *Queries) SellOrderSeats(ctx context.Context, orderID *uuid.UUID) ([]SellOrderSeatsRow, error) {
+	rows, err := q.db.Query(ctx, sellOrderSeats, orderID)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected(), nil
+	defer rows.Close()
+	items := []SellOrderSeatsRow{}
+	for rows.Next() {
+		var i SellOrderSeatsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.EventID,
+			&i.Status,
+			&i.Version,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const updateOrder = `-- name: UpdateOrder :exec

@@ -62,6 +62,8 @@ func run() error {
 			return err
 		}
 		defer vk.Close()
+	} else {
+		logger.WarnContext(ctx, "VALKEY_URL is not set: waiting rooms answer 503 and requests are not rate limited")
 	}
 
 	app, err := server.New(server.Deps{

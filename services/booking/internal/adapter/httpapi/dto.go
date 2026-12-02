@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"math"
 	"time"
 
 	"github.com/google/uuid"
@@ -72,10 +73,13 @@ type eventDetailsRequest struct {
 	Description string    `json:"description"`
 	StartsAt    time.Time `json:"starts_at"`
 	EndsAt      time.Time `json:"ends_at"`
+	WaitingRoom bool      `json:"waiting_room"`
 }
 
 func (r eventDetailsRequest) toDomain() domain.EventDetails {
-	return domain.EventDetails{Name: r.Name, Description: r.Description, StartsAt: r.StartsAt, EndsAt: r.EndsAt}
+	return domain.EventDetails{
+		Name: r.Name, Description: r.Description, StartsAt: r.StartsAt, EndsAt: r.EndsAt, WaitingRoom: r.WaitingRoom,
+	}
 }
 
 type createEventRequest struct {
@@ -94,6 +98,7 @@ type eventResponse struct {
 	Currency    string     `json:"currency"`
 	Status      string     `json:"status"`
 	PublishedAt *time.Time `json:"published_at"`
+	WaitingRoom bool       `json:"waiting_room"`
 	CreatedAt   time.Time  `json:"created_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`
 }
@@ -102,7 +107,7 @@ func toEventResponse(e domain.Event) eventResponse {
 	return eventResponse{
 		ID: e.ID, VenueID: e.VenueID, Name: e.Name, Description: e.Description,
 		StartsAt: utc(e.StartsAt), EndsAt: utc(e.EndsAt), Currency: e.Currency, Status: string(e.Status),
-		PublishedAt: utcPtr(e.PublishedAt), CreatedAt: utc(e.CreatedAt), UpdatedAt: utc(e.UpdatedAt),
+		PublishedAt: utcPtr(e.PublishedAt), WaitingRoom: e.WaitingRoom, CreatedAt: utc(e.CreatedAt), UpdatedAt: utc(e.UpdatedAt),
 	}
 }
 
@@ -125,6 +130,7 @@ type seatResponse struct {
 	Number  int       `json:"number"`
 	Price   int64     `json:"price"`
 	Status  string    `json:"status"`
+	Version int64     `json:"version"`
 }
 
 type seatsResponse struct {
@@ -138,7 +144,7 @@ func toSeatsResponse(eventID uuid.UUID, seats []domain.Seat, now time.Time) seat
 	for i, s := range seats {
 		items[i] = seatResponse{
 			ID: s.ID, Section: s.Section, Row: s.Row, Number: s.Number, Price: s.PriceAmount,
-			Status: string(s.EffectiveStatus(now)),
+			Status: string(s.EffectiveStatus(now)), Version: s.Version,
 		}
 	}
 	return seatsResponse{EventID: eventID, Items: items}
@@ -202,4 +208,27 @@ func toOrderResponse(o domain.Order) orderResponse {
 		ID: o.ID, EventID: o.EventID, Status: string(o.Status), FailureReason: o.FailureReason, Items: items, TotalAmount: o.TotalAmount,
 		Currency: o.Currency, ExpiresAt: utc(o.ExpiresAt), CreatedAt: utc(o.CreatedAt), UpdatedAt: utc(o.UpdatedAt),
 	}
+}
+
+type queueResponse struct {
+	EventID uuid.UUID `json:"event_id"`
+	Status  string    `json:"status"` // waiting | admitted
+	// Position is 1 for the next user to be admitted; 0 once admitted.
+	Position             int        `json:"position"`
+	QueueSize            int        `json:"queue_size"`
+	EstimatedWaitSeconds int        `json:"estimated_wait_seconds"`
+	AdmissionToken       *string    `json:"admission_token"`
+	AdmissionExpiresAt   *time.Time `json:"admission_expires_at"`
+}
+
+func toQueueResponse(st app.QueueStatus) queueResponse {
+	r := queueResponse{EventID: st.EventID, Status: "waiting", QueueSize: st.Place.Size}
+	if st.Place.Admitted {
+		r.Status = "admitted"
+		r.AdmissionToken, r.AdmissionExpiresAt = &st.Token, utcPtr(st.TokenExp)
+		return r
+	}
+	r.Position = st.Place.Ahead + 1
+	r.EstimatedWaitSeconds = int(math.Ceil(st.Place.Wait.Seconds()))
+	return r
 }

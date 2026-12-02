@@ -1,16 +1,22 @@
 package postgres_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"google.golang.org/protobuf/encoding/protojson"
 
+	bookingv1 "github.com/huydevct/ticket-booking/gen/go/booking/v1"
+	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/messaging"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/postgres"
 	"github.com/huydevct/ticket-booking/services/booking/internal/app"
 	"github.com/huydevct/ticket-booking/services/booking/internal/domain"
@@ -229,7 +235,7 @@ func TestUnitOfWorkRollsBack(t *testing.T) {
 // TestMarkHeldFencing: a writer holding an older fencing token must not overwrite a hold written
 // with a newer token (its distributed lock expired and someone else took over).
 func TestMarkHeldFencing(t *testing.T) {
-	_, repos := newStore(t)
+	store, repos := newStore(t)
 	ctx := t.Context()
 	e := mustEvent(t, repos, mustVenue(t, repos).ID, t0.Add(24*time.Hour))
 	seats, _ := domain.NewSeats(e.ID, []domain.SeatRow{{Section: "A", Row: "1", FromNumber: 1, ToNumber: 1}}, uuid.New, t0)
@@ -254,12 +260,24 @@ func TestMarkHeldFencing(t *testing.T) {
 		return app.HoldRequest{EventID: e.ID, OrderID: order, SeatIDs: []uuid.UUID{seats[0].ID}, HeldUntil: t0.Add(time.Hour), Now: t0, Fence: fence}
 	}
 
+	// Seat writes publish seat events, so they only work inside a transaction.
+	markHeld := func(r app.HoldRequest) (ids []uuid.UUID, err error) {
+		err = store.Do(ctx, func(ctx context.Context, tx app.Repositories) error {
+			ids, err = tx.Seats.MarkHeld(ctx, r)
+			return err
+		})
+		return ids, err
+	}
+	if _, err := repos.Seats.MarkHeld(ctx, req(uuid.New(), 1)); err == nil {
+		t.Error("MarkHeld outside a transaction must fail: its seat event could not be published atomically")
+	}
+
 	newer := newOrder("newer")
-	if got, err := repos.Seats.MarkHeld(ctx, req(newer, 7)); err != nil || len(got) != 1 {
+	if got, err := markHeld(req(newer, 7)); err != nil || len(got) != 1 {
 		t.Fatalf("MarkHeld(fence 7) = %v, %v", got, err)
 	}
 	stale := newOrder("stale")
-	if got, err := repos.Seats.MarkHeld(ctx, req(stale, 5)); err != nil || len(got) != 0 {
+	if got, err := markHeld(req(stale, 5)); err != nil || len(got) != 0 {
 		t.Fatalf("stale token must not write: %v, %v", got, err)
 	}
 	current, _ := repos.Seats.GetByIDs(ctx, e.ID, []uuid.UUID{seats[0].ID})
@@ -268,8 +286,89 @@ func TestMarkHeldFencing(t *testing.T) {
 	}
 
 	// Without fencing (fence 0) the write is unconditional — used by the pessimistic strategy under row lock.
-	if got, err := repos.Seats.MarkHeld(ctx, req(stale, 0)); err != nil || len(got) != 1 {
+	if got, err := markHeld(req(stale, 0)); err != nil || len(got) != 1 {
 		t.Errorf("MarkHeld(fence 0) = %v, %v", got, err)
+	}
+}
+
+// TestSeatChangesArePublished: every seat status change increments the seat version and writes one
+// SeatsChanged message (key = event ID) to the outbox, in the same transaction.
+func TestSeatChangesArePublished(t *testing.T) {
+	store, repos := newStore(t)
+	ctx := t.Context()
+	e := mustEvent(t, repos, mustVenue(t, repos).ID, t0.Add(24*time.Hour))
+	seats, _ := domain.NewSeats(e.ID, []domain.SeatRow{{Section: "A", Row: "1", FromNumber: 1, ToNumber: 2}}, uuid.New, t0)
+	if err := repos.Seats.CreateMany(ctx, seats); err != nil {
+		t.Fatal(err)
+	}
+	u := domain.NewUser(uuid.New(), "p@example.com", "hash", t0)
+	if err := repos.Users.Create(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	o := domain.Order{
+		ID: uuid.New(), UserID: u.ID, EventID: e.ID, Status: domain.OrderPending, Currency: "VND",
+		ExpiresAt: t0.Add(time.Hour), IdempotencyKey: "k", RequestHash: []byte("k"), CreatedAt: t0, UpdatedAt: t0,
+	}
+	if err := repos.Orders.Create(ctx, o); err != nil {
+		t.Fatal(err)
+	}
+	ids := []uuid.UUID{seats[0].ID, seats[1].ID}
+	slices.SortFunc(ids, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
+
+	step := func(name string, fn func(ctx context.Context, tx app.Repositories) error) {
+		t.Helper()
+		if err := store.Do(ctx, fn); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	step("hold", func(ctx context.Context, tx app.Repositories) error {
+		_, err := tx.Seats.HoldConditional(ctx, app.HoldRequest{EventID: e.ID, OrderID: o.ID, SeatIDs: ids, HeldUntil: t0.Add(time.Hour), Now: t0})
+		return err
+	})
+	step("sell", func(ctx context.Context, tx app.Repositories) error {
+		_, err := tx.Seats.SellOrderSeats(ctx, o.ID)
+		return err
+	})
+	step("release (nothing held any more)", func(ctx context.Context, tx app.Repositories) error {
+		_, err := tx.Seats.ReleaseOrderSeats(ctx, o.ID)
+		return err
+	})
+
+	rows, err := testDB.Pool.Query(ctx, `SELECT topic, key, payload FROM outbox_messages ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type msg struct {
+		Topic, Key string
+		Payload    []byte
+	}
+	got, err := pgx.CollectRows(rows, pgx.RowToStructByPos[msg])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("want 2 messages (hold, sell; an empty release publishes nothing), got %d", len(got))
+	}
+	for i, wantStatus := range []string{"held", "sold"} {
+		var m bookingv1.SeatsChanged
+		if err := protojson.Unmarshal(got[i].Payload, &m); err != nil {
+			t.Fatal(err)
+		}
+		if got[i].Topic != messaging.TopicSeatEvents || got[i].Key != e.ID.String() || m.GetEventId() != e.ID.String() {
+			t.Errorf("message %d: topic %q key %q event %q", i, got[i].Topic, got[i].Key, m.GetEventId())
+		}
+		if len(m.GetSeats()) != 2 {
+			t.Fatalf("message %d: want 2 seats, got %d", i, len(m.GetSeats()))
+		}
+		for _, st := range m.GetSeats() {
+			if st.GetStatus() != wantStatus || st.GetVersion() != int64(i+1) {
+				t.Errorf("message %d: seat %s = %s v%d, want %s v%d", i, st.GetSeatId(), st.GetStatus(), st.GetVersion(), wantStatus, i+1)
+			}
+		}
+	}
+	current, _ := repos.Seats.GetByIDs(ctx, e.ID, ids)
+	if current[0].Version != 2 {
+		t.Errorf("seat version = %d, want 2", current[0].Version)
 	}
 }
 

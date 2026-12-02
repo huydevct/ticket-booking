@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Ticket Booking — Booking API
-  version: 0.4.0
+  version: 0.5.0
   description: |
     Booking service of the ticket-booking system: accounts, venues, events and seat maps.
 
@@ -29,6 +29,8 @@ tags:
     description: Events and their lifecycle
   - name: seats
     description: Seat maps of events
+  - name: queue
+    description: Waiting rooms of flash-sale events
   - name: orders
     description: Seat holds and purchases
   - name: ops
@@ -380,6 +382,67 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
 
+  /v1/events/{id}/queue:
+    parameters:
+      - $ref: "#/components/parameters/ID"
+    post:
+      tags: [queue]
+      summary: Join the waiting room of a flash-sale event
+      description: |
+        Only for events with `waiting_room: true` that are on sale. Users are admitted from the head of
+        the queue at a fixed rate (`WAITING_ROOM_BATCH` every `WAITING_ROOM_INTERVAL`). Once `admitted`,
+        the response carries an `admission_token` to send as `Admission-Token` when placing the order.
+
+        Idempotent: joining again keeps your place. While `waiting`, poll `GET` after `Retry-After` seconds.
+        Rate limited per user.
+      operationId: joinQueue
+      responses:
+        "200":
+          description: Your place in the queue
+          headers:
+            Retry-After:
+              description: While waiting — seconds before asking again
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/QueueStatus" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: The event has no waiting room, or is not on sale
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
+    get:
+      tags: [queue]
+      summary: Your place in the waiting room
+      description: |
+        Same answer as joining, without joining: 404 if you are not in the queue. Once admitted, every
+        call returns a fresh `admission_token` (tokens expire after `ADMISSION_TOKEN_TTL`; you stay admitted).
+      operationId: getQueueStatus
+      responses:
+        "200":
+          description: Your place in the queue
+          headers:
+            Retry-After:
+              description: While waiting — seconds before asking again
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/QueueStatus" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: The event has no waiting room, or is not on sale
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
+
   /v1/orders:
     post:
       tags: [orders]
@@ -391,9 +454,19 @@ paths:
         **Idempotent:** the `Idempotency-Key` header is required. Repeating a request with the same key
         returns the order created the first time (same status and body, plus `Idempotent-Replayed: true`).
         Reusing a key with a different request returns 422.
+
+        **Flash sales:** for an event with `waiting_room: true`, send the `Admission-Token` header
+        obtained from the event's queue (`POST /v1/events/{id}/queue`); without a valid token: 403.
+
+        **Rate limited** per user (token bucket, `RATE_LIMIT_*`): 429 with `Retry-After` when exceeded.
       operationId: placeOrder
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
+        - name: Admission-Token
+          in: header
+          required: false
+          description: Admission token from the event's waiting room (only for events with `waiting_room`)
+          schema: { type: string }
       requestBody:
         required: true
         content:
@@ -412,8 +485,15 @@ paths:
               schema: { $ref: "#/components/schemas/Order" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: The event sells through a waiting room and the admission token is missing, invalid, expired, or for another user or event
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
         "409": { $ref: "#/components/responses/Conflict" }
         "422": { $ref: "#/components/responses/Unprocessable" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
 
   /v1/orders/{id}:
     parameters:
@@ -474,6 +554,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
 
   /v1/orders/{id}/cancel:
     parameters:
@@ -493,6 +574,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
 
 security:
   - bearerAuth: []
@@ -566,6 +648,26 @@ components:
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
+    TooManyRequests:
+      description: Per-user rate limit exceeded (token bucket)
+      headers:
+        Retry-After:
+          description: Seconds until the next request may pass
+          schema: { type: integer }
+        RateLimit-Limit:
+          description: Burst size of the bucket
+          schema: { type: integer }
+        RateLimit-Remaining:
+          description: Requests still allowed right now
+          schema: { type: integer }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    ServiceUnavailable:
+      description: A feature the request needs is unavailable (e.g. the waiting room without Valkey)
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
 
   schemas:
     Status:
@@ -573,6 +675,18 @@ components:
       required: [status]
       properties:
         status: { type: string, example: ok }
+
+    QueueStatus:
+      type: object
+      required: [event_id, status, position, queue_size, estimated_wait_seconds, admission_token, admission_expires_at]
+      properties:
+        event_id: { type: string, format: uuid }
+        status: { type: string, enum: [waiting, admitted] }
+        position: { type: integer, description: "1 = next to be admitted; 0 once admitted" }
+        queue_size: { type: integer, description: Users who joined the queue so far }
+        estimated_wait_seconds: { type: integer }
+        admission_token: { type: string, nullable: true, description: "Set once admitted: send it as `Admission-Token` to `POST /v1/orders`" }
+        admission_expires_at: { type: string, format: date-time, nullable: true }
 
     Problem:
       type: object
@@ -663,6 +777,7 @@ components:
         description: { type: string, maxLength: 5000 }
         starts_at: { type: string, format: date-time, example: "2030-01-31T19:00:00+07:00" }
         ends_at: { type: string, format: date-time, example: "2030-01-31T22:00:00+07:00" }
+        waiting_room: { type: boolean, default: false, description: "Flash sale: buyers must queue for an admission token (`POST /v1/events/{id}/queue`) before placing an order" }
     CreateEventInput:
       type: object
       required: [venue_id, currency, name, starts_at, ends_at]
@@ -674,9 +789,10 @@ components:
         description: { type: string, maxLength: 5000 }
         starts_at: { type: string, format: date-time, example: "2030-01-31T19:00:00+07:00" }
         ends_at: { type: string, format: date-time, example: "2030-01-31T22:00:00+07:00" }
+        waiting_room: { type: boolean, default: false, description: "Flash sale: buyers must queue for an admission token (`POST /v1/events/{id}/queue`) before placing an order" }
     Event:
       type: object
-      required: [id, venue_id, name, description, starts_at, ends_at, currency, status, published_at, created_at, updated_at]
+      required: [id, venue_id, name, description, starts_at, ends_at, currency, status, published_at, waiting_room, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
         venue_id: { type: string, format: uuid }
@@ -687,6 +803,7 @@ components:
         currency: { type: string, example: VND }
         status: { $ref: "#/components/schemas/EventStatus" }
         published_at: { type: string, format: date-time, nullable: true }
+        waiting_room: { type: boolean }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
     EventPage:
@@ -722,7 +839,7 @@ components:
       enum: [available, held, sold]
     Seat:
       type: object
-      required: [id, section, row, number, price, status]
+      required: [id, section, row, number, price, status, version]
       properties:
         id: { type: string, format: uuid }
         section: { type: string }
@@ -730,6 +847,12 @@ components:
         number: { type: integer }
         price: { type: integer, format: int64 }
         status: { $ref: "#/components/schemas/SeatStatus" }
+        version:
+          type: integer
+          format: int64
+          description: |
+            Increases on every status change of the seat. The realtime stream sends `{seat_id, status, version}` updates;
+            apply one only if its version is higher than the one you have.
     SeatMap:
       type: object
       required: [event_id, items]
