@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -13,7 +14,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/twmb/franz-go/pkg/kgo"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/huydevct/ticket-booking/pkg/kafkax"
+	"github.com/huydevct/ticket-booking/pkg/tracing"
 )
 
 // Producer publishes records synchronously (*kgo.Client implements it).
@@ -26,9 +30,11 @@ type RelayConfig struct {
 	Pool     *pgxpool.Pool
 	Producer Producer
 	// LockID is the PostgreSQL advisory lock that makes one relay active at a time (per database).
-	LockID       int64
-	BatchSize    int           // default 100
-	PollInterval time.Duration // pause when the outbox is empty; default 200ms
+	LockID    int64
+	BatchSize int // default 100
+	// PollInterval is the safety net: the relay normally wakes up on the NOTIFY sent by Enqueue,
+	// and polls only in case a notification was missed (listener reconnecting). Default 1s.
+	PollInterval time.Duration
 	// Retention: published rows older than this are deleted. Default 72h. Keeping them a while
 	// helps debugging ("was it published, when?").
 	Retention time.Duration
@@ -58,7 +64,7 @@ func NewRelay(cfg RelayConfig) (*Relay, error) {
 		cfg.BatchSize = 100
 	}
 	if cfg.PollInterval <= 0 {
-		cfg.PollInterval = 200 * time.Millisecond
+		cfg.PollInterval = time.Second
 	}
 	if cfg.Retention <= 0 {
 		cfg.Retention = 72 * time.Hour
@@ -69,9 +75,16 @@ func NewRelay(cfg RelayConfig) (*Relay, error) {
 	return &Relay{cfg: cfg}, nil
 }
 
-// Run publishes until ctx is cancelled.
+// Run publishes until ctx is cancelled. It runs a batch as soon as a transaction that enqueued
+// messages commits (LISTEN), and at least every PollInterval.
 func (r *Relay) Run(ctx context.Context) error {
 	r.cfg.Logger.InfoContext(ctx, "outbox relay started")
+	wake := make(chan struct{}, 1)
+	listenCtx, stopListening := context.WithCancel(ctx)
+	var listener sync.WaitGroup
+	listener.Go(func() { r.listen(listenCtx, wake) })
+	defer func() { stopListening(); listener.Wait() }()
+
 	backoff := r.cfg.PollInterval
 	for {
 		n, err := r.PublishBatch(ctx)
@@ -96,13 +109,68 @@ func (r *Relay) Run(ctx context.Context) error {
 		}
 		r.updateLag(ctx)
 		if wait > 0 {
+			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				r.cfg.Logger.InfoContext(ctx, "outbox relay stopped")
 				return nil
-			case <-time.After(wait):
+			case <-wake:
+				if err != nil { // Kafka is failing: a notification must not cut the back-off short
+					<-timer.C
+				}
+				timer.Stop()
+			case <-timer.C:
 			}
 		}
+	}
+}
+
+// listen keeps a dedicated connection LISTENing on NotifyChannel and signals wake for every
+// notification. If the connection breaks, it reconnects after a second; meanwhile the relay
+// still polls, so nothing is lost — only delayed by up to PollInterval.
+func (r *Relay) listen(ctx context.Context, wake chan<- struct{}) {
+	for {
+		err := r.waitForNotifications(ctx, wake)
+		if ctx.Err() != nil {
+			return
+		}
+		r.cfg.Logger.WarnContext(ctx, "outbox relay: LISTEN connection lost; polling until it is back", slog.Any("error", err))
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (r *Relay) waitForNotifications(ctx context.Context, wake chan<- struct{}) error {
+	pc, err := r.cfg.Pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	// Take the connection out of the pool for good: a LISTENing session must not be handed to
+	// other callers, and it is closed (not returned) when we stop.
+	conn := pc.Hijack()
+	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
+	if _, err := conn.Exec(ctx, "LISTEN "+NotifyChannel); err != nil {
+		return err
+	}
+	signal(wake) // rows committed before LISTEN took effect
+	for {
+		if _, err := conn.WaitForNotification(ctx); err != nil {
+			return err
+		}
+		signal(wake)
+	}
+}
+
+// signal wakes the relay without blocking: one pending wake-up is enough, since a batch publishes
+// everything committed so far.
+func signal(wake chan<- struct{}) {
+	select {
+	case wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -115,6 +183,32 @@ type row struct {
 	payload   []byte
 	headers   []byte
 	createdAt time.Time
+}
+
+// publishSpan continues the trace stored with the message (the request that wrote it) with a
+// producer span that starts when the row was written and ends when Kafka has it: its length is the
+// time the message waited in the outbox. The consumer's span becomes its child.
+// It returns nil for messages written without a trace.
+func publishSpan(ctx context.Context, x row, headers map[string]string) trace.Span {
+	ctx = tracing.Extract(ctx, headers)
+	if !trace.SpanContextFromContext(ctx).IsValid() {
+		return nil
+	}
+	start := x.createdAt
+	if now := time.Now(); start.After(now) { // clock skew between the writer and the relay
+		start = now
+	}
+	ctx, span := tracing.Tracer("outbox").Start(ctx, "publish "+x.typ,
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithTimestamp(start),
+		trace.WithAttributes(
+			tracing.String("messaging.system", "kafka"),
+			tracing.String("messaging.destination.name", x.topic),
+			tracing.String("messaging.message.id", x.messageID),
+			tracing.String("messaging.kafka.message.key", x.key),
+		))
+	tracing.Inject(ctx, headers)
+	return span
 }
 
 // PublishBatch publishes up to BatchSize rows and returns how many it published.
@@ -149,10 +243,19 @@ func (r *Relay) PublishBatch(ctx context.Context) (int, error) {
 
 		records := make([]*kgo.Record, len(batch))
 		ids := make([]int64, len(batch))
+		spans := make([]trace.Span, 0, len(batch))
+		defer func() {
+			for _, sp := range spans {
+				sp.End()
+			}
+		}()
 		for i, x := range batch {
 			headers := map[string]string{}
 			if err := json.Unmarshal(x.headers, &headers); err != nil {
 				return fmt.Errorf("outbox row %d: headers: %w", x.id, err)
+			}
+			if sp := publishSpan(ctx, x, headers); sp != nil {
+				spans = append(spans, sp)
 			}
 			msg := kafkax.Message{
 				ID: x.messageID, Type: x.typ, Source: headers[kafkax.HeaderSource], Time: x.createdAt,
@@ -165,6 +268,9 @@ func (r *Relay) PublishBatch(ctx context.Context) (int, error) {
 		pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		if err := r.cfg.Producer.ProduceSync(pctx, records...).FirstErr(); err != nil {
+			for _, sp := range spans {
+				tracing.Fail(sp, err)
+			}
 			return fmt.Errorf("publish %d messages: %w", len(records), err)
 		}
 		if _, err := tx.Exec(ctx, `UPDATE outbox_messages SET published_at = now() WHERE id = ANY ($1)`, ids); err != nil {

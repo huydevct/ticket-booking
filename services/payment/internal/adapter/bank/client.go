@@ -20,6 +20,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/huydevct/ticket-booking/pkg/tracing"
 	"github.com/huydevct/ticket-booking/services/payment/internal/app"
 	"github.com/huydevct/ticket-booking/services/payment/internal/domain"
 	"github.com/huydevct/ticket-booking/services/payment/internal/resilience"
@@ -64,7 +65,7 @@ func New(cfg Config, reg prometheus.Registerer, logger *slog.Logger) (*Client, e
 	return &Client{
 		base: base,
 		// No client-wide timeout: each attempt gets its own context deadline instead.
-		http:    &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()}, //nolint:errcheck,forcetypeassert // DefaultTransport is always *http.Transport
+		http:    &http.Client{Transport: tracing.Transport(http.DefaultTransport.(*http.Transport).Clone(), "bank")}, //nolint:errcheck,forcetypeassert // DefaultTransport is always *http.Transport
 		cfg:     cfg,
 		breaker: resilience.NewBreaker(cfg.Breaker),
 		metrics: m,

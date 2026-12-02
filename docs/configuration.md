@@ -20,8 +20,10 @@ Never commit real secrets. Invalid or missing required values make the service *
 | `VALKEY_PORT` | `16379` | Valkey port on the host (avoids clashing with a local Redis on 6379) |
 | `REDPANDA_KAFKA_PORT` | `19092` | Kafka API port on the host |
 | `REDPANDA_CONSOLE_PORT` | `8080` | Redpanda Console port |
+| `PROMETHEUS_PORT` | `19090` | Prometheus on the host (`make obs-up`) |
+| `GRAFANA_PORT` | `3000` | Grafana on the host (`make obs-up`) |
 
-Other fixed Redpanda ports: `18081` (schema registry), `18082` (HTTP proxy), `19644` (admin API).
+Other fixed Redpanda ports: `18081` (schema registry), `18082` (HTTP proxy), `19644` (admin API). Tempo: `4318` (OTLP/HTTP in), `3200` (API).
 
 ## Makefile
 
@@ -31,6 +33,8 @@ Other fixed Redpanda ports: `18081` (schema registry), `18082` (HTTP proxy), `19
 | `DB_NAME` | `$(SERVICE)` | Database of that service (`booking`, `payment`) |
 | `DB_URL` | built from the `POSTGRES_*` variables and `DB_NAME` | Connection string used by goose for migrations |
 | `against` | `main` | Git branch `make proto-breaking` compares the protos with |
+| `BENCH`, `COUNT` | `.`, `1` | Benchmark regex and repetitions for `make bench` |
+| `old`, `new` | — | Benchmark outputs compared by `make benchstat` |
 
 Override on the command line: `make migrate-up SERVICE=payment DB_URL=postgres://...`.
 
@@ -48,6 +52,7 @@ Override on the command line: `make migrate-up SERVICE=payment DB_URL=postgres:/
 | `ACCESS_TOKEN_TTL` | `15m` | | Access token lifetime (Go duration) |
 | `REFRESH_TOKEN_TTL` | `720h` | | Refresh token lifetime; must be longer than the access token TTL |
 | `HTTP_ADDR` | `:8000` | | Listen address |
+| `ADMIN_ADDR` | `:9095` | | Internal admin port: `/metrics` (OpenMetrics, exemplars), `/healthz`, `/readyz`, `/debug/pprof/`. Never expose it publicly |
 | `HTTP_READ_HEADER_TIMEOUT` | `5s` | | Max time to read request headers (Slowloris protection) |
 | `HTTP_READ_TIMEOUT` | `15s` | | Max time to read the whole request |
 | `HTTP_WRITE_TIMEOUT` | `15s` | | Max time to write the response |
@@ -86,7 +91,7 @@ Reads the same `services/booking/.env` with `make run-worker`. Jobs: expire hold
 | `KAFKA_TOPIC_PARTITIONS` | `3` | | Partitions of topics the worker creates at start-up (`payment.commands`, `payment.events`, `booking.seat-events`, retry/DLQ topics) |
 | `KAFKA_CONSUMER_MAX_ATTEMPTS` | `5` | | Deliveries of a failing message (first + retries) before the dead-letter topic |
 | `KAFKA_CONSUMER_RETRY_DELAY` | `5s` | | How long a failed message waits in the retry topic |
-| `OUTBOX_POLL_INTERVAL` | `200ms` | | How often the relay looks for new outbox rows (when idle) |
+| `OUTBOX_POLL_INTERVAL` | `1s` | | Safety-net poll of the relay. Normally it wakes up on `NOTIFY` at commit ([ADR-0016](adr/0016-outbox-relay-listen-notify.md)); the poll only catches notifications lost while the `LISTEN` connection reconnects |
 | `OUTBOX_BATCH_SIZE` | `100` | | Rows published per relay transaction (1–10000) |
 | `PAYMENT_ADDR` | — | | Optional gRPC address of payment (`localhost:9090`). When set, a timed-out saga step first asks `GetPayment` instead of blindly re-sending |
 | `INTERNAL_AUTH_SECRET` | — | with `PAYMENT_ADDR` | HMAC key for service tokens, **≥ 32 bytes**, same value as in the payment service. Removed from the environment after reading |
@@ -146,7 +151,7 @@ Uses `DATABASE_*`, `BANK_*`, `PAYMENT_MAX_CALL_DURATION` and `LOG_LEVEL` as abov
 | `WORKER_ADMIN_ADDR` | `:9092` | HTTP `/metrics`, `/healthz`, `/readyz` (database + Kafka reachable) |
 | `KAFKA_BROKERS` | — (required) | Comma-separated seed brokers |
 | `KAFKA_TOPIC_PARTITIONS`, `KAFKA_CONSUMER_MAX_ATTEMPTS`, `KAFKA_CONSUMER_RETRY_DELAY` | `3`, `5`, `5s` | As for the booking worker |
-| `OUTBOX_POLL_INTERVAL`, `OUTBOX_BATCH_SIZE` | `200ms`, `100` | As for the booking worker |
+| `OUTBOX_POLL_INTERVAL`, `OUTBOX_BATCH_SIZE` | `1s`, `100` | As for the booking worker |
 | `RECONCILE_INTERVAL` | `30s` | Time between reconciliation runs |
 | `RECONCILE_PENDING_GRACE` | `30s` | A pending payment untouched this long is looked up at the bank |
 | `RECONCILE_ABANDON_AFTER` | `1h` | A pending payment the bank does not know after this long becomes `failed/abandoned` |
@@ -166,19 +171,34 @@ Same `.env`, `make run-mockbank`. Faults can also be changed at runtime with `PU
 | `MOCKBANK_HANG_RATE`, `MOCKBANK_HANG_DURATION` | `0.05`, `30s` | No answer **after** charging |
 | `MOCKBANK_DECLINE_ABOVE` | `50000000` | Larger amounts are declined (0 = never) |
 
+### Tracing (every process)
+
+Standard OpenTelemetry variables, read by the SDK ([observability.md](observability.md#traces)). Commented out in each `.env.example`.
+
+| Variable | Default | Description |
+|---|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | — | OTLP/HTTP endpoint, e.g. `http://localhost:4318` (Tempo from `make obs-up`). Unset: spans are created but not exported |
+| `OTEL_TRACES_SAMPLER` | `parentbased_always_on` | `parentbased_traceidratio` in production |
+| `OTEL_TRACES_SAMPLER_ARG` | — | Ratio for `traceidratio`, e.g. `0.1` |
+| `OTEL_SERVICE_NAME` | name of the binary | `booking-api`, `booking-worker`, `payment-api`, `payment-worker`, `mockbank`, `realtime` |
+| `OTEL_RESOURCE_ATTRIBUTES` | — | Extra attributes, e.g. `deployment.environment=local` |
+| `OTEL_TRACES_EXPORTER` | `otlp` | `none` disables export |
+
 ## Ports
 
 | Port | Process |
 |---|---|
 | 8000 | booking API |
+| 9095 | booking API admin (`/metrics`, `/healthz`, `/readyz`, `/debug/pprof/`) |
 | 9090 | payment gRPC |
-| 9091 | payment API admin (`/metrics`, `/healthz`, `/readyz`) |
+| 9091 | payment API admin (`/metrics`, `/healthz`, `/readyz`, `/debug/pprof/`) — every admin port serves pprof |
 | 9092 | payment worker admin |
 | 9093 | booking worker admin |
 | 8085 | realtime WebSocket |
 | 9094 | realtime admin |
 | 9200 | mock bank |
 | 5432, 16379, 19092, 8080 | Postgres, Valkey, Redpanda, Redpanda Console |
+| 19090, 3000, 4318, 3200 | Prometheus, Grafana, Tempo OTLP/HTTP, Tempo API (`make obs-up`) |
 
 Durations use Go syntax: `300ms`, `15s`, `10m`, `720h`.
 
@@ -198,4 +218,11 @@ The load test only places orders, so it needs neither the worker, Kafka nor the 
 
 `make chaos-saga` ([development.md › Chaos test](development.md#chaos-test-checkout-saga)) runs every binary with its own settings
 (short saga timeouts, fast reconciliation) against dedicated databases `booking_chaos` / `payment_chaos` and booking's API on port **18000**.
-Flags (pass with `ARGS="..."`): `-orders` (per wave, 15), `-down` (outage length), `-step-timeout` (5s), `-settle-timeout` (3m).
+Flags (pass with `ARGS="..."`): `-orders` (per wave, 15), `-down` (outage length), `-step-timeout` (5s), `-settle-timeout` (3m),
+`-outbox-poll` (relay safety-net poll; the chaos scenario uses `100ms`), `-scenario` (`chaos` or `latency`).
+
+## Checkout latency
+
+`make checkout-latency` is the same program with `-scenario latency -orders 50`: a healthy bank (10 ms, no faults), sequential checkouts,
+then the idle transactions per second of both databases ([observability.md › Checkout latency](observability.md#checkout-latency)).
+It needs the same free ports as the chaos test (18000, 9090–9093, 9095, 9200).

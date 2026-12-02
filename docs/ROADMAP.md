@@ -6,7 +6,7 @@
 >
 > Cách dùng: tick `[x]` khi xong. Mỗi phase chỉ coi là xong khi đạt **"Xong khi"** và tự trả lời được **"Tự hỏi"**. Mỗi quyết định kiến trúc quan trọng ghi 1 ADR trong `docs/adr/`.
 
-**Tiến độ:** Phase 0 ☑ · 1 ☑ · 2 ☑ · 3 ☑ · 4 ☑ · 5 ☑ · 6 ☐ · 7 ☐ · 8 ☐ · 9 ☐ · 10 ☐
+**Tiến độ:** Phase 0 ☑ · 1 ☑ · 2 ☑ · 3 ☑ · 4 ☑ · 5 ☑ · 6 ☑ · 7 ☐ · 8 ☐ · 9 ☐ · 10 ☐
 
 ---
 
@@ -450,20 +450,63 @@ make down       # tắt (giữ data) — `make nuke` để xoá luôn data
 
 ## Phase 6 — Observability & Performance (~1 tuần)
 
-- [ ] OTel SDK: traces, metrics, logs có `trace_id`
-- [ ] Trace xuyên suốt HTTP → Kafka → gRPC
-- [ ] RED metrics cho mỗi service
-- [ ] Định nghĩa **SLO** + alert theo burn rate
-- [ ] Dashboard Grafana
-- [ ] `pprof` endpoint (chỉ nội bộ) + `go test -bench`
-- [ ] Tối ưu 1 điểm nóng, ghi số trước/sau vào ADR
-- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
+- [x] OTel SDK: traces (OTLP/HTTP → Tempo khi có `OTEL_EXPORTER_OTLP_ENDPOINT`, sampler/resource bằng biến `OTEL_*` chuẩn), metrics (giữ Prometheus client, thêm **exemplar** `trace_id`), logs JSON có `trace_id`/`span_id` — [ADR-0015](adr/0015-observability-otel-traces-prometheus-slo.md)
+- [x] Trace xuyên suốt HTTP → Kafka → gRPC: span HTTP (tên theo route), SQL (`pg <tên query sqlc>`, `pg pool.acquire`), Valkey, outbox `publish` (dài bằng thời gian chờ trong outbox), Kafka consume, gRPC client/server (`otelgrpc`), bank (`otelhttp`, cả mockbank), realtime `fanout`
+- [x] RED metrics cho mỗi service: booking-api `http_server_requests_total{method,route,code}` + `http_server_request_duration_seconds` (mới, admin port `:9095`); payment gRPC; worker (Kafka, outbox, saga); realtime
+- [x] Định nghĩa **SLO** + alert theo burn rate: 3 SLO (booking availability 99,9 %, booking latency 99 % < 500 ms, payment availability 99,9 %), multi-window multi-burn-rate (14,4/6 → page, 3/1 → ticket), unit test bằng `promtool` (`make rules-test`)
+- [x] Dashboard Grafana "Ticket booking — RED" (provision sẵn: SLO burn rate, error budget, RED từng service, exemplar → Tempo, async, Go runtime) + service graph từ Tempo — `make obs-up`
+- [x] `pprof` endpoint (chỉ trên admin port, `pkg/admin` dùng chung cho mọi process) + `go test -bench` (`make bench`, `make benchstat`)
+- [x] Tối ưu 1 điểm nóng, ghi số trước/sau vào ADR: relay outbox thức dậy bằng **LISTEN/NOTIFY** thay vì chờ poll — checkout p50 **204 → 35 ms**, p99 **418 → 60 ms**, tải DB lúc rảnh của relay booking giảm 3 lần — [ADR-0016](adr/0016-outbox-relay-listen-notify.md)
+- [x] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase — mới: [`docs/observability.md`](observability.md)
 
-**Xong khi:** từ 1 request chậm, lần ra được span gây chậm trong Grafana.
+**Xong khi:** từ 1 request chậm, lần ra được span gây chậm trong Grafana. ✅
+- Chạy thật (`make obs-up`, đủ 6 process gửi span tới Tempo): một transaction khác giữ khoá dòng của một ghế 3 s → `POST /v1/orders`
+  cho ghế đó mất **2,33 s**. Exemplar trên `http_server_request_duration_seconds{route="/v1/orders"}` mang `trace_id=fc336a…` →
+  trace trong Tempo: `POST /v1/orders` 2331 ms, trong đó **`pg HoldSeatsConditional` 2323 ms** — span gây chậm thấy ngay
+  (từng bước: [observability.md › From a slow request to the slow span](observability.md#from-a-slow-request-to-the-slow-span)).
+- Tự động: `TestRequestIsTracedAndMeasured` (booking e2e) — histogram có exemplar mang đúng trace ID của request, trace có span request
+  đặt tên theo route và các span SQL là con của nó; `TestCheckoutThroughKafka` — span consume là con của span publish;
+  `TestTraceCrossesGRPCAndBank` (payment e2e) — client → server gRPC → bank → mockbank trong một trace.
 
 **Tự hỏi:**
-- Vì sao không gắn `user_id` làm label metric?
-- Head sampling vs tail sampling?
+- **Vì sao không gắn `user_id` làm label metric?**
+
+  > Vì mỗi tổ hợp giá trị label là **một time series riêng**, sống trong RAM của Prometheus (index + chunk đang ghi, cỡ vài KB/series)
+  > và trong mọi truy vấn. `http_server_request_duration_seconds` có 11 bucket + `_sum` + `_count` = 13 series cho mỗi tổ hợp
+  > `{method, route}`. Thêm `user_id` với 100 000 người dùng: 13 × số route × 100 000 → hàng chục triệu series. Prometheus hết bộ nhớ,
+  > query chậm, Grafana Cloud free (10k series) vượt hạn mức ngay. Đó là "cardinality explosion"; nó xảy ra âm thầm khi lượng người
+  > dùng tăng, nghĩa là đúng lúc hệ thống đang bận nhất.
+  >
+  > Quy tắc đang áp dụng trong code: label chỉ lấy từ **tập nhỏ, cố định, biết trước** — method, route *pattern* (`/v1/orders/{id}`,
+  > không phải path thật; route lạ → `unmatched`), status code, topic, outcome. Test `TestRequestIsTracedAndMeasured` khẳng định
+  > path parameter không bao giờ thành label.
+  >
+  > Câu hỏi "user X gặp chuyện gì?" thuộc về **trace và log**, nơi giá trị nhiều/không giới hạn là bình thường: span có attribute,
+  > log có `user_id` + `trace_id`, và exemplar nối từ metric (tổng hợp) xuống đúng một request (chi tiết). Metrics trả lời "có vấn đề
+  > không, ở đâu, lớn cỡ nào"; trace/log trả lời "vì sao, với ai". Nếu thật cần số liệu theo khách hàng (billing, top tenant), dùng
+  > label có số giá trị *chặn trên* (plan: free/pro) hoặc đưa vào hệ phân tích (ClickHouse/BigQuery), không phải Prometheus.
+
+- **Head sampling vs tail sampling?**
+
+  > **Head sampling**: quyết định giữ/bỏ trace **ngay khi bắt đầu** (ở span gốc), rồi truyền quyết định đó trong `traceparent`
+  > (cờ `sampled`) để mọi service làm theo. Đây là thứ đang dùng: `OTEL_TRACES_SAMPLER=parentbased_traceidratio`,
+  > `OTEL_TRACES_SAMPLER_ARG=0.1` → giữ 10 %, service con theo quyết định của cha nên trace không bao giờ bị cụt giữa chừng.
+  > ✅ Rẻ: trace bị bỏ thì gần như không tốn gì (span không ghi, không gửi); không cần thành phần thêm.
+  > ❌ Mù: lúc bắt đầu chưa biết request sẽ lỗi hay chậm — 10 % giữ lại chủ yếu là request bình thường, còn **trace của request
+  > chậm hiếm gặp (p99.9) hay lỗi thì 90 % bị vứt**, đúng loại cần nhất khi điều tra.
+  >
+  > **Tail sampling**: giữ **mọi** span tới khi trace kết thúc, *rồi* mới quyết định dựa trên toàn bộ trace — giữ 100 % trace có lỗi,
+  > 100 % trace chậm hơn 500 ms, 1 % phần còn lại. Làm ở OTel Collector (`tailsamplingprocessor`), không làm được trong app vì một
+  > trace trải qua nhiều process.
+  > ✅ Giữ đúng thứ đáng giữ, bỏ được 95 %+ dung lượng mà không mất trace quan trọng.
+  > ❌ Tốn: Collector phải đệm mọi span trong cửa sổ chờ (vài chục giây) → RAM; mọi span của một trace phải tới **cùng một** Collector
+  > (cần load-balancing exporter theo trace ID); "trace kết thúc" chỉ là đoán bằng timeout — span đến muộn (consumer Kafka chạy sau
+  > vài giây, như saga ở đây) có thể lỡ quyết định.
+  >
+  > Thực tế thường **kết hợp**: head sampling ở mức vừa phải để chặn chi phí ngay tại app, tail sampling ở Collector để chắc chắn giữ
+  > lỗi/chậm. Với dự án này: local giữ 100 % (`parentbased_always_on`); trên k8s/Grafana Cloud free (giới hạn GB trace/tháng) dự kiến
+  > head 10–20 % + Collector tail policy "lỗi hoặc > 500 ms thì giữ". Exemplar vẫn trỏ tới trace thật vì `tracing.Observe` chỉ gắn
+  > exemplar khi span **được sample** — đồ thị không có chấm dẫn tới trace đã bị bỏ.
 
 ---
 

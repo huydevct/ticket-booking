@@ -19,7 +19,13 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
 	paymentv1 "github.com/huydevct/ticket-booking/gen/go/payment/v1"
+	"github.com/huydevct/ticket-booking/pkg/admin"
 	"github.com/huydevct/ticket-booking/pkg/clock"
 	"github.com/huydevct/ticket-booking/pkg/grpcx"
 	"github.com/huydevct/ticket-booking/pkg/svcauth"
@@ -44,13 +50,17 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	tracing.Setup("payment-e2e") // W3C propagator: events carry the trace of their command
+	// W3C propagator: events carry the trace of their command. Spans are recorded in memory; the
+	// provider is set once (tracers taken earlier, like testDB's pgx tracer, follow only the first).
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)))
+	otel.SetTextMapPropagator(propagation.TraceContext{})
 	code := m.Run()
 	testDB.Close()
 	os.Exit(code)
 }
 
 var (
+	spans      = tracetest.NewSpanRecorder()
 	testSecret = strings.Repeat("e2e-internal-secret-", 3)
 	discard    = slog.New(slog.DiscardHandler)
 )
@@ -99,7 +109,7 @@ func newEnv(t *testing.T, o options) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bankSrv := httptest.NewServer(bank)
+	bankSrv := httptest.NewServer(tracing.Handler(bank, "mockbank"))
 	t.Cleanup(bankSrv.Close)
 
 	cfg := config.Config{
@@ -112,7 +122,7 @@ func newEnv(t *testing.T, o options) *env {
 		},
 	}
 	clk := clock.NewManual(time.Now().UTC().Truncate(time.Microsecond))
-	srv, err := server.New(server.Deps{Config: cfg, Pool: testDB.Pool, Clock: clk, Logger: discard, Registry: server.NewRegistry()})
+	srv, err := server.New(server.Deps{Config: cfg, Pool: testDB.Pool, Clock: clk, Logger: discard, Registry: admin.NewRegistry()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +155,7 @@ func (e *env) dial(service, secret string) *grpc.ClientConn {
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithPerRPCCredentials(signer),
 		grpc.WithUnaryInterceptor(grpcx.UnaryClientRequestID()),
+		grpcx.ClientTracing(),
 	)
 	if err != nil {
 		e.t.Fatal(err)

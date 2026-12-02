@@ -80,7 +80,59 @@ services:
       redpanda:
         condition: service_healthy
 
+  # ---- Observability (profile "obs": make obs-up) -------------------------------------------
+  # The Go processes run on the host (make run …): Prometheus scrapes their admin ports through
+  # host.docker.internal, and they push spans to Tempo on localhost:4318 (OTLP/HTTP).
+
+  prometheus:
+    image: prom/prometheus:v3.8.0
+    profiles: [obs]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+      - --enable-feature=exemplar-storage   # keep the trace IDs attached to histogram observations
+      - --web.enable-remote-write-receiver  # Tempo writes span metrics and the service graph here
+      - --web.enable-lifecycle              # curl -X POST localhost:19090/-/reload after editing rules
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports:
+      - "${PROMETHEUS_PORT:-19090}:9090"   # 9090 is payment's gRPC port
+    volumes:
+      - ./compose/observability/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+
+  tempo:
+    image: grafana/tempo:2.9.0
+    profiles: [obs]
+    user: "0"   # the image runs as uid 10001, which cannot write to a fresh named volume
+    command: ["-config.file=/etc/tempo.yaml"]
+    ports:
+      - "${TEMPO_OTLP_HTTP_PORT:-4318}:4318"  # OTLP/HTTP from the services
+      - "${TEMPO_PORT:-3200}:3200"            # query API (Grafana)
+    volumes:
+      - ./compose/observability/tempo.yaml:/etc/tempo.yaml:ro
+      - tempo-data:/var/tempo
+
+  grafana:
+    image: grafana/grafana:12.3.0
+    profiles: [obs]
+    environment:
+      # Local only: anonymous admin, no login form.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_FEATURE_TOGGLES_ENABLE: traceqlEditor
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./compose/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./compose/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on: [prometheus, tempo]
+
 volumes:
   postgres-data:
   valkey-data:
   redpanda-data:
+  prometheus-data:
+  tempo-data:
+  grafana-data:

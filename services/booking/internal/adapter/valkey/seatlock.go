@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/huydevct/ticket-booking/pkg/tracing"
 	"github.com/huydevct/ticket-booking/services/booking/internal/app"
 )
 
@@ -22,6 +23,7 @@ func Connect(ctx context.Context, url string) (*redis.Client, error) {
 		return nil, fmt.Errorf("parse valkey url: %w", err)
 	}
 	c := redis.NewClient(opts)
+	c.AddHook(tracingHook{tracer: tracing.Tracer("valkey")})
 	if err := c.Ping(ctx).Err(); err != nil {
 		_ = c.Close()
 		return nil, fmt.Errorf("ping valkey: %w", err)

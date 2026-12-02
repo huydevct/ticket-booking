@@ -341,6 +341,11 @@ Schema shared by both services (`pkg/outbox.SchemaSQL`, copied into each service
 Indexes: `outbox_messages_unpublished_idx (id) WHERE published_at IS NULL` (what the relay reads),
 `outbox_messages_published_at_idx (published_at) WHERE published_at IS NOT NULL` (cleanup).
 
+Notification channel `outbox_messages`: every `Enqueue` also runs `SELECT pg_notify('outbox_messages', '')` in the same transaction.
+PostgreSQL delivers it only at commit (never after a rollback) and folds duplicates within one transaction. The relay keeps one
+connection outside the pool in `LISTEN outbox_messages` and runs a batch on each notification; it still polls every
+`OUTBOX_POLL_INTERVAL` (1 s) in case a notification was lost while that connection reconnected ([ADR-0016](adr/0016-outbox-relay-listen-notify.md)).
+
 `inbox_messages (consumer, message_id, processed_at)`, PK `(consumer, message_id)`: a consumer claims a message with
 `INSERT … ON CONFLICT DO NOTHING` inside the transaction that handles it; no row inserted ⇒ already handled ⇒ skip.
 Index `inbox_messages_processed_at_idx` for a future cleanup job. Only booking uses the inbox (payment deduplicates by `order_id`).
@@ -405,8 +410,9 @@ Every query the service runs. Names match the sqlc functions in `sqlcgen`.
 | `ReleaseOrderSeats` | `UPDATE seats SET status='available', order_id=NULL, held_until=NULL, version=version+1 WHERE order_id=$1 AND status='held' RETURNING id, event_id, status, version` | rows | cancel, worker, saga: failed |
 | `CreateSaga`, `GetSaga`, `GetSagaForUpdate`, `UpdateSaga` | `order_sagas` by `order_id` (`FOR UPDATE` after the order row) | row | confirm, saga steps |
 | `ListDueSagas` | `SELECT order_id … WHERE state IN ('awaiting_payment','compensating') AND deadline_at <= $now ORDER BY deadline_at LIMIT n` | — (each one is then locked and re-checked) | saga timeouts |
-| outbox `Enqueue` (`pkg/outbox`) | `INSERT INTO outbox_messages …` in the caller's transaction | — | confirm, saga steps, every seat status change (`SeatsChanged`) |
+| outbox `Enqueue` (`pkg/outbox`) | `INSERT INTO outbox_messages …` + `SELECT pg_notify('outbox_messages', '')` in the caller's transaction | — | confirm, saga steps, every seat status change (`SeatsChanged`) |
 | relay batch (`pkg/outbox`) | `pg_try_advisory_xact_lock` · `SELECT … WHERE published_at IS NULL ORDER BY id LIMIT n` · `UPDATE … SET published_at` | advisory | worker |
+| relay wake-up (`pkg/outbox`) | `LISTEN outbox_messages` on a dedicated connection (hijacked from the pool) | — | worker |
 | inbox `Claim` (`pkg/outbox`) | `INSERT INTO inbox_messages … ON CONFLICT DO NOTHING` | unique index | saga consumer |
 
 ## Transactions and locking

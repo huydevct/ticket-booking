@@ -28,12 +28,13 @@ ticket-booking/
 ├── proto/                      # Protobuf contracts (payment/v1: payment.proto = gRPC, messages.proto = Kafka commands/events;
 │                               #   booking/v1/seat_events.proto = seat events for realtime)
 ├── gen/go/                     # module: Go code generated from proto/ (committed, do not edit)
-├── pkg/                        # module: shared infrastructure (logx, clock, svcauth, grpcx, tracing, kafkax, outbox, testkit)
+├── pkg/                        # module: shared infrastructure (logx, clock, svcauth, grpcx, tracing, admin, kafkax, outbox, testkit)
 ├── buf.yaml, buf.gen.yaml      # buf lint/breaking rules, code generation
 ├── compose/postgres/initdb.d/  # SQL run on a fresh Postgres volume (creates the payment database)
+├── compose/observability/      # Prometheus (scrape config, SLO rules + promtool tests), Tempo, Grafana (datasources, dashboards)
 ├── docs/                       # documentation + ADRs
 ├── loadtest/                   # k6 seat contention test (seed, script, verification)
-│   ├── sagachaos/              # module: chaos test of the checkout saga (make chaos-saga)
+│   ├── sagachaos/              # module: chaos test of the checkout saga (make chaos-saga) + checkout latency (make checkout-latency)
 │   └── wsfanout/               # module: memory per WebSocket + fan-out latency (make ws-fanout)
 ├── compose.yaml                # local infrastructure
 ├── Makefile                    # all dev commands
@@ -66,6 +67,12 @@ Run `make` (or `make help`) for the full list.
 | Load test | `loadtest strategy=<s>`, `loadtest-all` | k6 seat contention test (**wipes the local DB**) |
 | Chaos | `chaos-saga [ARGS="…"]` | Kill payment in the middle of checkouts, restart it, verify both databases are consistent (own DBs, see below) |
 | Realtime | `ws-fanout [ARGS="-conns 10000"]` | Open N WebSocket connections to a real realtime binary: memory per connection, fan-out latency (see below) |
+| Observability | `obs-up` / `obs-down` | Start / stop Prometheus, Tempo and Grafana (with the infrastructure) — [observability.md](observability.md) |
+| | `obs-reload` | Reload Prometheus after editing its config or rules |
+| | `rules-test` | `promtool check config` + unit tests of the SLO rules and alerts |
+| Performance | `bench [BENCH=<regex>] [COUNT=n]` | Go benchmarks of every module (`-short`: Docker tests are skipped) |
+| | `benchstat old=<f> new=<f>` | Compare two `make bench` outputs with significance testing |
+| | `checkout-latency [ARGS="…"]` | Sequential checkouts against real binaries: confirm → confirmed p50/p90/p99 + idle DB load (see below) |
 | Cleanup | `clean` | Remove `coverage/`, `dist/` |
 
 `build`, `tidy`, `fmt`, `lint`, `test`, `test-unit` and `cover` loop over **every module** in `go.work`.
@@ -196,9 +203,15 @@ A service with its own database: add `CREATE DATABASE <name>;` to `compose/postg
 | End-to-end | payment `internal/e2e` | Yes | Real gRPC server + mock bank: charge/replay/refund, bank timeout + reconciliation, deadline propagation, circuit breaker, service auth, ledger consistency under random failures; saga commands (`commands_test.go`: re-sent commands, tombstones, deferred refunds, permanent errors, trace continuation) |
 | Unit (concurrency) | realtime `internal/hub`, `internal/ws` | No | Fan-out, slow/stuck clients dropped, ping timeout, connection limit, origin check, shutdown 1001 — under `-race` with **goleak** (`goleak.VerifyTestMain`: a test fails if it leaves a goroutine behind) |
 | End-to-end | realtime `internal/e2e` | Yes | **Two replicas** + Redpanda: a client on either replica receives its event's seat updates, in order, and nothing else |
+| Tracing + metrics | booking `internal/e2e/observability_test.go`, `pipeline_test.go`; payment `internal/e2e/tracing_test.go` | Yes | Spans recorded in memory (`tracetest.SpanRecorder`): request span named after the route with SQL spans as children, exemplar = request's trace ID, path parameters never become labels, Kafka consume is a child of the outbox publish, gRPC client → server → bank → mock bank in one trace |
+| Outbox wake-up | `pkg/outbox/notify_test.go` | Yes | Relay with a 1-hour poll still publishes within a second of commit (`NOTIFY`), nothing after rollback, `LISTEN` again after its connection is killed |
+| Alert rules | `compose/observability/prometheus/tests/slo_test.yml` | Yes (`prom/prometheus` image) | `make rules-test`: burn-rate alerts page at 9 % errors, only ticket at 3 % slow requests, stay silent when healthy |
+| Benchmarks | `*_test.go` `Benchmark*` (httpapi, hub, feed) | No | `make bench` — [observability.md › Benchmarks](observability.md#benchmarks) |
 | Chaos | `loadtest/sagachaos` | Yes | Every real binary, payment killed mid-saga (see below) |
 | Load | `loadtest/` | Yes | k6: thousands of simultaneous buyers; correctness verified with SQL afterwards (see below) |
 
+- E2E packages install an in-memory span recorder as the global tracer provider **once** in `TestMain` (the OTel global delegates to the
+  first provider set only); tests find their spans by trace ID.
 - Always run with `-race`. `make test-unit` (`-short`) skips the Docker-based packages.
 - Integration/e2e packages start **one** PostgreSQL (and, where needed, Valkey) container per package in `TestMain` (`internal/testutil/pgtest`, `internal/testutil/vktest`), apply the embedded migrations, and truncate tables / flush Valkey before each test.
 - Concurrency tests: start goroutines behind a closed channel so they fire together, never call `t.Fatal` from them, and run them repeatedly (`-count=10 -race`) before trusting them.
@@ -247,6 +260,24 @@ timeouts. Then:
 Scenario 1 (`-down 5s`) ends with every order confirmed (the saga re-sends the charge); scenario 2 (`-down 40s`, longer than the saga waits)
 ends with the late orders `failed/payment_timeout` and refunded. Process logs are in `loadtest/results/chaos-*.log`.
 Stop locally running workers first: they share Redpanda's consumer groups.
+
+## Checkout latency
+
+```bash
+make up && make tools
+make checkout-latency                    # 5 warm-up + 50 measured checkouts; ARGS="-orders 100 -outbox-poll 200ms"
+```
+
+Same program and isolated databases as the chaos test (`-scenario latency`), but the bank is fast and healthy (10 ms, no faults). Checkouts
+run one after the other; each is timed from the `202` of confirm until `GET /v1/orders/{id}` says `confirmed`. Afterwards the system idles
+15 s (PostgreSQL reports an idle backend's counters up to ~10 s late), then the committed transactions of both databases are counted over 20 s:
+
+```
+confirm → confirmed: p50 35ms  p90 52ms  p99 60ms  max 63ms
+booking_chaos 4.1 tx/s, payment_chaos 33.1 tx/s
+```
+
+Before/after numbers of the outbox change are in [ADR-0016](adr/0016-outbox-relay-listen-notify.md).
 
 ## Realtime fan-out test
 
@@ -305,6 +336,7 @@ Docs are organized **by topic**, not by phase. When code changes, update the mat
 | New/changed environment variable or port | `configuration.md` (+ `.env.example`) |
 | New Make target, tool or convention | `development.md` |
 | Changed setup/run steps | `getting-started.md`, `README.md` |
+| New metric, span, SLO, alert or dashboard panel | `observability.md` (+ `compose/observability/`) |
 | Architecture decision | New ADR + table in `architecture.md` |
 
-When a new topic appears, create a new file in `docs/` and link it from the table in `README.md` (expected: `deployment.md`, `ci-cd.md`, `observability.md`, `operations.md`).
+When a new topic appears, create a new file in `docs/` and link it from the table in `README.md` (expected: `deployment.md`, `ci-cd.md`, `operations.md`).

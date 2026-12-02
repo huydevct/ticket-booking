@@ -1,0 +1,24 @@
+# Prometheus for local development: scrapes the admin ports of the processes started with
+# `make run …` on the host. In Kubernetes (Phase 7) the same jobs come from pod annotations.
+global:
+  scrape_interval: 5s       # short for local experiments; 15–30s in production
+  evaluation_interval: 5s
+
+rule_files:
+  - rules/*.yml
+
+scrape_configs:
+  - job_name: booking-api
+    static_configs: [{ targets: ["host.docker.internal:9095"] }]
+  - job_name: booking-worker
+    static_configs: [{ targets: ["host.docker.internal:9093"] }]
+  - job_name: payment-api
+    static_configs: [{ targets: ["host.docker.internal:9091"] }]
+  - job_name: payment-worker
+    static_configs: [{ targets: ["host.docker.internal:9092"] }]
+  - job_name: realtime
+    static_configs: [{ targets: ["host.docker.internal:9094"] }]
+  - job_name: prometheus
+    static_configs: [{ targets: ["localhost:9090"] }]
+  - job_name: tempo
+    static_configs: [{ targets: ["tempo:3200"] }]

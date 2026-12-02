@@ -91,7 +91,10 @@ One update reached all 10 000 clients in p50 52 ms, p99 88 ms (from producing to
 | `realtime_slow_clients_dropped_total` | Clients cut off because their buffer was full — alert if it climbs |
 | `realtime_messages_enqueued_total`, `realtime_subscribers`, `realtime_watched_events` | Fan-out volume |
 | `realtime_feed_records_total{outcome}` | `published`, `ignored` (unknown type), `invalid` |
-| `realtime_feed_delay_seconds` | Kafka record timestamp → fan-out |
+| `realtime_feed_delay_seconds` | Kafka record timestamp → fan-out (exemplars: trace ID of the change) |
+
+Each record handled adds a span `fanout booking.v1.SeatsChanged` (attribute `realtime.receivers`) to the trace of the request that changed
+the seats, under the relay's `publish` span — one per replica ([observability.md](observability.md#traces)).
 
 ## Flash sales
 

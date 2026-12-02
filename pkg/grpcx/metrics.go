@@ -7,9 +7,12 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/status"
+
+	"github.com/huydevct/ticket-booking/pkg/tracing"
 )
 
 // ServerMetrics records RED metrics (rate, errors, duration) for every unary call.
+// Durations carry the trace ID as an exemplar, so a slow bucket in Grafana links to a trace.
 type ServerMetrics struct {
 	handled *prometheus.CounterVec
 	latency *prometheus.HistogramVec
@@ -37,7 +40,7 @@ func (m *ServerMetrics) UnaryInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		start := time.Now()
 		resp, err := handler(ctx, req)
-		m.latency.WithLabelValues(info.FullMethod).Observe(time.Since(start).Seconds())
+		tracing.Observe(ctx, m.latency.WithLabelValues(info.FullMethod), time.Since(start).Seconds())
 		m.handled.WithLabelValues(info.FullMethod, status.Code(err).String()).Inc()
 		return resp, err
 	}

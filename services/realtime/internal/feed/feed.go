@@ -18,8 +18,11 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/protobuf/encoding/protojson"
 
+	"go.opentelemetry.io/otel/trace"
+
 	bookingv1 "github.com/huydevct/ticket-booking/gen/go/booking/v1"
 	"github.com/huydevct/ticket-booking/pkg/kafkax"
+	"github.com/huydevct/ticket-booking/pkg/tracing"
 )
 
 // TypeSeatsChanged is the CloudEvents type of the records the feed understands.
@@ -49,8 +52,11 @@ type Metrics interface {
 	// Record counts a consumed record: outcome is "published", "ignored" or "invalid".
 	Record(outcome string)
 	// Delay observes the time from the record's creation (outbox → Kafka) to its fan-out.
-	Delay(d time.Duration)
+	// ctx carries the fan-out span (for an exemplar).
+	Delay(ctx context.Context, d time.Duration)
 }
+
+var tracer = tracing.Tracer("realtime/feed")
 
 // Feed pumps records from Kafka into a Publisher.
 type Feed struct {
@@ -95,9 +101,17 @@ func (f *Feed) handle(ctx context.Context, r *kgo.Record) {
 		f.logger.WarnContext(ctx, "invalid seat event", slog.String("message_id", msg.ID), slog.Any("error", err))
 		return
 	}
-	f.pub.Publish(eventID, payload)
+	// Continue the trace of the request that changed the seats (booking → outbox → Kafka → here):
+	// every replica adds its own fan-out span under the same publish span.
+	ctx = tracing.Extract(ctx, msg.Headers)
+	ctx, span := tracing.Start(ctx, tracer, "fanout "+msg.Type, trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(tracing.String("messaging.system", "kafka"), tracing.String("messaging.destination.name", msg.Topic),
+			tracing.String("messaging.message.id", msg.ID), tracing.String("booking.event_id", eventID)))
+	receivers := f.pub.Publish(eventID, payload)
+	span.SetAttributes(tracing.Int("realtime.receivers", receivers))
+	span.End()
 	f.metrics.Record("published")
-	f.metrics.Delay(f.now().Sub(r.Timestamp))
+	f.metrics.Delay(ctx, f.now().Sub(r.Timestamp))
 }
 
 // Encode turns a SeatsChanged payload (protojson) into the client message and returns the event ID

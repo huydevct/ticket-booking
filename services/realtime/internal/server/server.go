@@ -9,11 +9,11 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/collectors"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/twmb/franz-go/pkg/kgo"
 
+	"github.com/huydevct/ticket-booking/pkg/admin"
 	"github.com/huydevct/ticket-booking/pkg/kafkax"
+	"github.com/huydevct/ticket-booking/pkg/tracing"
 	"github.com/huydevct/ticket-booking/services/realtime/internal/config"
 	"github.com/huydevct/ticket-booking/services/realtime/internal/feed"
 	"github.com/huydevct/ticket-booking/services/realtime/internal/hub"
@@ -47,34 +47,11 @@ func New(cfg config.Config, reader *kgo.Client, reg *prometheus.Registry, logger
 
 	return &Server{
 		Handler: mux,
-		Admin:   adminHandler(reg, func(ctx context.Context) error { return kafkax.Ping(ctx, reader) }),
+		Admin:   admin.Handler(reg, func(ctx context.Context) error { return kafkax.Ping(ctx, reader) }),
 		Hub:     h,
 		WS:      wsh,
 		Feed:    feed.New(reader, h, logger, m),
 	}
-}
-
-// NewRegistry returns a metrics registry with the Go runtime and process collectors.
-func NewRegistry() *prometheus.Registry {
-	reg := prometheus.NewRegistry()
-	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
-	return reg
-}
-
-func adminHandler(reg *prometheus.Registry, ready func(context.Context) error) http.Handler {
-	mux := http.NewServeMux()
-	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}))
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-		defer cancel()
-		if err := ready(ctx); err != nil {
-			http.Error(w, "not ready", http.StatusServiceUnavailable)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
-	return mux
 }
 
 // metrics implements hub.Metrics, ws.Metrics and feed.Metrics.
@@ -125,4 +102,6 @@ func (m *metrics) Unsubscribed()          { m.subscribers.Dec() }
 func (m *metrics) Delivered(n int)        { m.sent.Add(float64(n)) }
 func (m *metrics) Dropped()               { m.dropped.Inc() }
 func (m *metrics) Record(outcome string)  { m.records.WithLabelValues(outcome).Inc() }
-func (m *metrics) Delay(d time.Duration)  { m.delay.Observe(d.Seconds()) }
+func (m *metrics) Delay(ctx context.Context, d time.Duration) {
+	tracing.Observe(ctx, m.delay, d.Seconds())
+}

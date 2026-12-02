@@ -53,6 +53,7 @@ func Dial(addr string, creds credentials.PerRPCCredentials) (*grpc.ClientConn, e
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithPerRPCCredentials(creds),
 		grpc.WithChainUnaryInterceptor(grpcx.UnaryClientRequestID()),
+		grpcx.ClientTracing(), // client span + traceparent: payment continues the saga's trace
 		grpc.WithDefaultServiceConfig(serviceConfig),
 	)
 	if err != nil {

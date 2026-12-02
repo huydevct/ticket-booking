@@ -24,9 +24,14 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"go.opentelemetry.io/otel/propagation"
+
 	"github.com/huydevct/ticket-booking/pkg/clock"
 	"github.com/huydevct/ticket-booking/pkg/testkit/redpandatest"
-	"github.com/huydevct/ticket-booking/pkg/tracing"
 	"github.com/huydevct/ticket-booking/services/booking/api"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/authn"
 	"github.com/huydevct/ticket-booking/services/booking/internal/app"
@@ -64,13 +69,20 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	tracing.Setup("booking-e2e")
+	// Record every span in memory so tests can look at the trace of a request. Set the provider
+	// once: tracers taken before the first SetTracerProvider (the pgx tracer of testDB) follow only
+	// that first provider.
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)))
+	otel.SetTextMapPropagator(propagation.TraceContext{})
 	code := m.Run()
 	testKafka.Close()
 	testValkey.Close()
 	testDB.Close()
 	os.Exit(code)
 }
+
+// spans holds every span ended by the app during the tests.
+var spans = tracetest.NewSpanRecorder()
 
 // t0 is "now" for every test; events are scheduled relative to it.
 var t0 = time.Date(2030, 1, 1, 9, 0, 0, 0, time.UTC)
@@ -83,6 +95,7 @@ type env struct {
 	worker   *server.Worker
 	router   routers.Router
 	payments *paymentStatuses
+	metrics  *prometheus.Registry
 }
 
 // sagaCfg is the checkout saga configuration of the tests.
@@ -124,8 +137,10 @@ func newEnvWith(t *testing.T, mod func(*config.Config)) *env {
 		// RateLimit stays disabled: tests drive many requests per user. flashsale_test enables it.
 	}
 	mod(&cfg)
+	reg := prometheus.NewRegistry()
 	srv, err := server.New(server.Deps{
-		Config: cfg, Pool: testDB.Pool, Valkey: testValkey.Client, Clock: clk,
+		Registry: reg,
+		Config:   cfg, Pool: testDB.Pool, Valkey: testValkey.Client, Clock: clk,
 		Logger:         slog.New(slog.DiscardHandler),
 		PasswordParams: authn.Argon2idParams{Memory: 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32},
 	})
@@ -160,7 +175,7 @@ func newEnvWith(t *testing.T, mod func(*config.Config)) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &env{t: t, url: ts.URL, clock: clk, srv: srv, worker: worker, router: router, payments: payments}
+	return &env{t: t, url: ts.URL, clock: clk, srv: srv, worker: worker, router: router, payments: payments, metrics: reg}
 }
 
 // testLogger shows the app's logs with -v only.

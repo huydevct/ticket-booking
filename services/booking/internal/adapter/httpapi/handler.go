@@ -3,6 +3,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"math"
 	"net/http"
@@ -25,8 +26,10 @@ type Options struct {
 	Queue    *app.QueueService
 	Verifier TokenVerifier
 	// Limiter limits the write endpoints of a buyer per user (token bucket); nil disables it.
-	Limiter     app.RateLimiter
-	Readiness   *Readiness
+	Limiter   app.RateLimiter
+	Readiness *Readiness
+	// Metrics records RED metrics per route; nil records nothing (unit tests).
+	Metrics     *Metrics
 	Clock       app.Clock
 	Logger      *slog.Logger
 	DocsEnabled bool // serve Swagger UI at /docs and the spec at /openapi.yaml
@@ -81,12 +84,15 @@ func New(o Options) http.Handler {
 	mux.Handle("POST /v1/orders/{id}/confirm", h.limited(h.api(h.confirmOrder)))
 	mux.Handle("POST /v1/orders/{id}/cancel", h.limited(h.api(h.cancelOrder)))
 
-	// Outermost first: every request gets an ID, is logged, and panics are recovered.
-	var root http.Handler = mux
+	// Outermost first: every request gets an ID and a span, is logged, and panics are recovered.
+	root := capturePattern(mux)
 	root = authenticate(o.Verifier, o.Logger)(root)
 	root = securityHeaders(root)
 	root = recoverer(o.Logger)(root)
 	root = accessLog(o.Logger)(root)
+	if o.Metrics != nil {
+		root = o.Metrics.instrument(root)
+	}
 	root = traceRequests(root)
 	root = requestID(root)
 	return root
@@ -123,6 +129,14 @@ func NewReadiness(check func(ctx context.Context) error, logger *slog.Logger) *R
 
 // SetShuttingDown marks the instance as not ready.
 func (rd *Readiness) SetShuttingDown() { rd.shuttingDown.Store(true) }
+
+// Check returns nil when the instance is ready (used by the admin port's /readyz).
+func (rd *Readiness) Check(ctx context.Context) error {
+	if rd.shuttingDown.Load() {
+		return errors.New("shutting down")
+	}
+	return rd.check(ctx)
+}
 
 func (rd *Readiness) handle(w http.ResponseWriter, r *http.Request) {
 	if rd.shuttingDown.Load() {

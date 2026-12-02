@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/huydevct/ticket-booking/pkg/admin"
 	"github.com/huydevct/ticket-booking/pkg/clock"
 	"github.com/huydevct/ticket-booking/pkg/kafkax"
 	"github.com/huydevct/ticket-booking/pkg/logx"
@@ -42,7 +43,10 @@ func run() error {
 	}
 	logger := logx.New(os.Stdout, cfg.LogLevel)
 	slog.SetDefault(logger)
-	shutdownTracing := tracing.Setup("payment-worker")
+	shutdownTracing, err := tracing.Setup(ctx, "payment-worker")
+	if err != nil {
+		return err
+	}
 	defer func() { _ = shutdownTracing(context.Background()) }()
 
 	connectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -59,7 +63,7 @@ func run() error {
 	}
 	defer producer.Close()
 
-	reg := server.NewRegistry()
+	reg := admin.NewRegistry()
 	bankClient, err := server.NewBank(cfg.Bank, reg, logger)
 	if err != nil {
 		return err
@@ -72,21 +76,21 @@ func run() error {
 		return err
 	}
 
-	admin := &http.Server{Addr: cfg.AdminAddr, Handler: server.AdminHandler(reg, func(ctx context.Context) error {
+	adminSrv := &http.Server{Addr: cfg.AdminAddr, Handler: admin.Handler(reg, func(ctx context.Context) error {
 		if err := pool.Ping(ctx); err != nil {
 			return err
 		}
 		return kafkax.Ping(ctx, producer)
 	}), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
-		if err := admin.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		if err := adminSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("admin server stopped", slog.Any("error", err))
 		}
 	}()
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = admin.Shutdown(shutdownCtx)
+		_ = adminSrv.Shutdown(shutdownCtx)
 	}()
 
 	ensureCtx, cancel := context.WithTimeout(ctx, 30*time.Second)

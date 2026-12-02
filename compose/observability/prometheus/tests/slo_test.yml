@@ -1,0 +1,90 @@
+# promtool unit tests for slo.yml: make rules-test
+rule_files:
+  - ../rules/slo.yml
+
+evaluation_interval: 1m
+
+tests:
+  # 9 % of booking API requests fail for two hours: far above every burn-rate threshold of a 99.9 % SLO.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_requests_total{job="booking-api",method="POST",route="/v1/orders",code="201"}'
+        values: '0+910x120'
+      - series: 'http_server_requests_total{job="booking-api",method="POST",route="/v1/orders",code="500"}'
+        values: '0+90x120'
+      - series: 'http_server_requests_total{job="booking-api",method="GET",route="/healthz",code="500"}'
+        values: '0+1000x120'   # not a /v1 route: ignored
+    promql_expr_test:
+      - expr: round(slo:sli_error:ratio_rate5m{slo="booking-api-availability"}, 0.0001)
+        eval_time: 60m
+        exp_samples:
+          - labels: '{slo="booking-api-availability"}'
+            value: 0.09
+    alert_rule_test:
+      - eval_time: 30m   # the 1 h window already exceeds 14.4 × 0.1 %: the fast page fires (after for: 2m)
+        alertname: SLOBurnRateHigh
+        exp_alerts:
+          - exp_labels: { slo: booking-api-availability, severity: page, window: 1h }
+            exp_annotations: &page1h
+              summary: "booking-api-availability burns its error budget 14.4x too fast (1h/5m windows)"
+              description: "At this rate 2% of the 30-day error budget in 1 hour. Find the failing or slow route in the 'Ticket booking — RED' dashboard, click an exemplar, read the trace."
+          - exp_labels: { slo: booking-api-availability, severity: page, window: 6h }
+            exp_annotations: &page6h
+              summary: "booking-api-availability burns its error budget 6x too fast (6h/30m windows)"
+              description: "At this rate 5% of the 30-day error budget in 6 hours. Find the failing or slow route in the 'Ticket booking — RED' dashboard, click an exemplar, read the trace."
+          - exp_labels: { slo: booking-api-availability, severity: ticket, window: 1d }
+            exp_annotations: &ticket1d
+              summary: "booking-api-availability burns its error budget 3x too fast (1d/2h windows)"
+              description: "At this rate 10% of the 30-day error budget in 1 day. Find the failing or slow route in the 'Ticket booking — RED' dashboard, click an exemplar, read the trace."
+          - exp_labels: { slo: booking-api-availability, severity: ticket, window: 3d }
+            exp_annotations: &ticket3d
+              summary: "booking-api-availability burns its error budget 1x too fast (3d/6h windows)"
+              description: "At this rate the whole error budget in 30 days, if it goes on. Find the failing or slow route in the 'Ticket booking — RED' dashboard, click an exemplar, read the trace."
+
+  # A healthy service: errors at 0.05 % (half the budget), and an SLO without any traffic. No alert,
+  # and the error ratio is 0 rather than "no data" when there are no 5xx series at all.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_requests_total{job="booking-api",method="GET",route="/v1/events",code="200"}'
+        values: '0+19990x120'
+      - series: 'http_server_requests_total{job="booking-api",method="GET",route="/v1/events",code="503"}'
+        values: '0+10x120'
+      - series: 'grpc_server_handled_total{job="payment-api",grpc_method="/payment.v1.PaymentService/Charge",grpc_code="OK"}'
+        values: '0+100x120'
+      - series: 'grpc_server_handled_total{job="payment-api",grpc_method="/grpc.health.v1.Health/Check",grpc_code="Unavailable"}'
+        values: '0+100x120'    # health checks do not count
+    promql_expr_test:
+      - expr: slo:sli_error:ratio_rate1h{slo="payment-api-availability"}
+        eval_time: 90m
+        exp_samples:
+          - labels: 'slo:sli_error:ratio_rate1h{slo="payment-api-availability"}'
+            value: 0
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: SLOBurnRateHigh
+        exp_alerts: []
+
+  # Latency: 3 % of requests are slower than 500 ms — a 99 % SLO burns 3x: only the slow
+  # (ticket) alerts fire, not the pages.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_bucket{job="booking-api",method="POST",route="/v1/orders",le="0.25"}'
+        values: '0+90x120'
+      - series: 'http_server_request_duration_seconds_bucket{job="booking-api",method="POST",route="/v1/orders",le="0.5"}'
+        values: '0+96.5x120'
+      - series: 'http_server_request_duration_seconds_bucket{job="booking-api",method="POST",route="/v1/orders",le="+Inf"}'
+        values: '0+100x120'
+      - series: 'http_server_request_duration_seconds_count{job="booking-api",method="POST",route="/v1/orders"}'
+        values: '0+100x120'
+    alert_rule_test:
+      - eval_time: 119m
+        alertname: SLOBurnRateHigh
+        exp_alerts:
+          - exp_labels: { slo: booking-api-latency, severity: ticket, window: 1d }
+            exp_annotations:
+              summary: "booking-api-latency burns its error budget 3x too fast (1d/2h windows)"
+              description: "At this rate 10% of the 30-day error budget in 1 day. Find the failing or slow route in the 'Ticket booking — RED' dashboard, click an exemplar, read the trace."
+          - exp_labels: { slo: booking-api-latency, severity: ticket, window: 3d }
+            exp_annotations:
+              summary: "booking-api-latency burns its error budget 1x too fast (3d/6h windows)"
+              description: "At this rate the whole error budget in 30 days, if it goes on. Find the failing or slow route in the 'Ticket booking — RED' dashboard, click an exemplar, read the trace."

@@ -52,18 +52,21 @@ Valkey holds the waiting rooms and the rate-limit buckets, and the seat locks wh
 
 | Binary | Purpose |
 |---|---|
-| `booking/cmd/api` | HTTP API |
+| `booking/cmd/api` | HTTP API (`:8000`) + admin port (`:9095`) |
 | `booking/cmd/worker` | Expires seat holds, relays booking's outbox, consumes payment events into the saga, acts on saga timeouts (admin `:9093`) |
-| `payment/cmd/api` | gRPC API + admin port (`/metrics`, `/readyz`) |
+| `payment/cmd/api` | gRPC API + admin port (`:9091`) |
 | `payment/cmd/worker` | Consumes booking's commands (charge, refund), relays payment's outbox, reconciles with the bank (admin `:9092`) |
 | `payment/cmd/mockbank` | Mock card acquirer (dev/test only) |
-| `realtime/cmd/api` | WebSocket server (`:8085`) + admin port (`:9094`: `/metrics`, `/readyz`) |
+| `realtime/cmd/api` | WebSocket server (`:8085`) + admin port (`:9094`) |
+
+Every process has an internal **admin port** (`pkg/admin`): `/metrics`, `/healthz`, `/readyz`, `/debug/pprof/` — never exposed publicly
+([observability.md](observability.md)).
 
 Shared modules (module paths are prefixed with `github.com/huydevct/ticket-booking/`):
 
 | Module | Contents |
 |---|---|
-| `pkg` | Infrastructure shared by services — never business logic: `logx` (slog + request/trace IDs), `clock`, `svcauth` (service tokens), `grpcx` (interceptors, metrics), `tracing` (OpenTelemetry, W3C propagation), `kafkax` (message envelope, producer, at-least-once consumer with retry topic + DLQ, broadcast tail reader), `outbox` (transactional outbox, relay, inbox), `testkit/redpandatest` |
+| `pkg` | Infrastructure shared by services — never business logic: `logx` (slog + request/trace IDs), `clock`, `svcauth` (service tokens), `grpcx` (interceptors, metrics), `tracing` (OpenTelemetry setup + OTLP export, W3C propagation, pgx/HTTP span helpers, exemplars), `admin` (admin port: metrics, health, pprof), `kafkax` (message envelope, producer, at-least-once consumer with retry topic + DLQ, broadcast tail reader), `outbox` (transactional outbox, relay, inbox), `testkit/redpandatest` |
 | `gen/go` | Code generated from `proto/` by `buf` (committed) |
 
 Each service's `go.mod` points at `pkg` and `gen/go` with `replace` directives, so a module also builds outside the workspace (e.g. in a Docker build).
@@ -77,6 +80,16 @@ Each service's `go.mod` points at `pkg` and `gen/go` with `replace` directives, 
 | Redpanda | 26.3 | Kafka API compatible broker: `payment.commands`, `payment.events` (+ `.retry` / `.dlq` topics per consumer group), `booking.seat-events` |
 
 Each service owns its database (`booking`, `payment`) on the same Postgres instance; no service reads another's tables.
+
+### Observability (local, `make obs-up`)
+
+| Component | Version | Role |
+|---|---|---|
+| Prometheus | 3.8 | Scrapes every admin port (exemplars on), SLO recording rules and burn-rate alerts |
+| Tempo | 2.9 | Receives spans over OTLP/HTTP; derives a service graph and span metrics into Prometheus |
+| Grafana | 12.3 | Provisioned datasources and the "Ticket booking — RED" dashboard; exemplar → trace links |
+
+Details: [observability.md](observability.md), [ADR-0015](adr/0015-observability-otel-traces-prometheus-slo.md).
 
 ## Service internals
 
@@ -281,18 +294,25 @@ Non-admins only ever see `published` events; anything else returns 404 so drafts
 
 ### Request handling
 
-`requestID → traceRequests → accessLog → recoverer → securityHeaders → authenticate → router → [rate limit] → handler`
+`requestID → traceRequests → metrics → accessLog → recoverer → securityHeaders → authenticate → router (captures the route pattern) → [rate limit] → handler`
 
 The rate limit wraps only the buyer write routes; it needs the authenticated user, so it runs after `authenticate`.
 
 Every log line written with the request context includes `request_id` (also returned in the `X-Request-ID` header and in error bodies)
 and `trace_id`/`span_id`. `traceRequests` starts an OpenTelemetry server span (continuing an incoming W3C `traceparent`) and returns its
-trace ID in `X-Trace-ID`.
+trace ID in `X-Trace-ID`. The span is renamed after the matched route pattern (`POST /v1/orders/{id}/confirm`), and the same pattern
+labels the RED metrics (`metrics.instrument`), whose duration histogram carries the trace ID as an exemplar.
 
 **Tracing across Kafka**: the outbox stores `traceparent` and `x-request-id` with each message; the relay sends them as Kafka headers;
 the consumer starts a child span from them and passes the request ID on. One trace ID follows a checkout from the HTTP request through
-`ChargeRequested`, payment's handling, `PaymentSucceeded` and booking's saga step. (Spans are not exported yet — Phase 6 adds the
-OTel Collector; the IDs are already in every log line.)
+`ChargeRequested`, payment's handling, `PaymentSucceeded` and booking's saga step. The relay adds a producer span `publish <type>` that starts
+when the row was written, so the time a message waited in the outbox is visible. Database queries, Valkey commands, gRPC calls and bank
+requests get child spans too; spans are exported over OTLP to Tempo when `OTEL_EXPORTER_OTLP_ENDPOINT` is set
+([observability.md › Traces](observability.md#traces)).
+
+**Outbox relay wake-up**: `Enqueue` also runs `pg_notify('outbox_messages')` in the same transaction; the relay `LISTEN`s on a dedicated
+connection and publishes as soon as a transaction commits, polling every `OUTBOX_POLL_INTERVAL` (1 s) only as a safety net
+([ADR-0016](adr/0016-outbox-relay-listen-notify.md)).
 
 gRPC calls go through `RequestID → Logging → Metrics → Recovery → Auth → handler` (`pkg/grpcx`); the request ID travels from booking to payment
 in metadata `x-request-id`.
@@ -327,3 +347,5 @@ partitions move to another replica at once (a crashed consumer is replaced after
 | [0012](adr/0012-kafka-consumer-delivery.md) | At-least-once idempotent consumers, retry topic + DLQ, partition key = order_id | Accepted |
 | [0013](adr/0013-realtime-seat-map.md) | Realtime seat map: separate service, WebSocket, fan-out with a Kafka tail reader, per-seat versions | Accepted |
 | [0014](adr/0014-flash-sale-waiting-room-rate-limit.md) | Flash sales: Valkey waiting room with lazy windowed admission, HMAC admission tokens, token-bucket rate limit | Accepted |
+| [0015](adr/0015-observability-otel-traces-prometheus-slo.md) | Observability: OpenTelemetry traces, Prometheus metrics linked by exemplars, SLOs with burn-rate alerts | Accepted |
+| [0016](adr/0016-outbox-relay-listen-notify.md) | Outbox relay wakes up on LISTEN/NOTIFY; polling is only a safety net | Accepted |

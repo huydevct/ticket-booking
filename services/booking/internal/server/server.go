@@ -10,8 +10,10 @@ import (
 	"net/http"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/huydevct/ticket-booking/pkg/admin"
 	"github.com/huydevct/ticket-booking/pkg/clock"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/authn"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/httpapi"
@@ -29,11 +31,14 @@ type Deps struct {
 	Clock          clock.Clock
 	Logger         *slog.Logger
 	PasswordParams authn.Argon2idParams
+	// Registry receives the HTTP metrics; nil creates a private one (tests).
+	Registry *prometheus.Registry
 }
 
 // Server is the assembled application.
 type Server struct {
 	Handler   http.Handler
+	Admin     http.Handler // /metrics, /healthz, /readyz, /debug/pprof on the admin port
 	Readiness *httpapi.Readiness
 	Orders    *app.OrderService
 	Expirer   *app.OrderExpirer
@@ -106,6 +111,10 @@ func New(d Deps) (*Server, error) {
 		}
 	}
 
+	reg := d.Registry
+	if reg == nil {
+		reg = admin.NewRegistry()
+	}
 	handler := httpapi.New(httpapi.Options{
 		Auth:        authSvc,
 		Catalog:     app.NewCatalogService(repos, store, d.Clock),
@@ -114,11 +123,12 @@ func New(d Deps) (*Server, error) {
 		Limiter:     limiter,
 		Verifier:    tokens,
 		Readiness:   readiness,
+		Metrics:     httpapi.NewMetrics(reg),
 		Clock:       d.Clock,
 		Logger:      d.Logger,
 		DocsEnabled: d.Config.DocsEnabled,
 	})
-	return &Server{Handler: handler, Readiness: readiness, Orders: orders, Expirer: app.NewOrderExpirer(store, d.Clock)}, nil
+	return &Server{Handler: handler, Admin: admin.Handler(reg, readiness.Check), Readiness: readiness, Orders: orders, Expirer: app.NewOrderExpirer(store, d.Clock)}, nil
 }
 
 // SagaConfig converts the saga configuration.

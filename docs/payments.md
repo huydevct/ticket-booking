@@ -257,6 +257,11 @@ Bank outcome unknown, database errors, timeouts → retry topic (the bank call i
 | `bank_request_duration_seconds{operation}` | Attempt latency |
 | `bank_circuit_breaker_state` | 0 closed, 1 open, 2 half-open |
 
+Latency histograms carry the trace ID as an exemplar. Traces show the gRPC call (`otelgrpc`, client and server), one `bank POST`/`GET`
+span per attempt (retries visible), the mock bank's server span and every SQL statement ([observability.md](observability.md#traces)).
+The payment API availability SLO (99.9 %) counts `Unknown`, `Internal`, `Unavailable`, `DeadlineExceeded`, `DataLoss` and
+`Unimplemented` as errors ([observability.md › SLOs](observability.md#slos-and-alerts)).
+
 | Metric (both workers: payment `:9092`, booking `:9093`) | |
 |---|---|
 | `outbox_published_total`, `outbox_pending_messages`, `outbox_oldest_pending_age_seconds` | Outbox relay throughput and lag (alert on age) |

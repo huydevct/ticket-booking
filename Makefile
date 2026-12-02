@@ -95,12 +95,12 @@ up: ## Start Postgres, Valkey, Redpanda (+ Console) and wait until healthy
 	docker compose up -d --wait
 
 .PHONY: down
-down: ## Stop containers (keep data)
-	docker compose down
+down: ## Stop containers (keep data), observability stack included
+	docker compose --profile obs down
 
 .PHONY: nuke
 nuke: ## Stop containers AND delete all local data volumes
-	docker compose down -v
+	docker compose --profile obs down -v
 
 .PHONY: ps
 ps: ## Show container status
@@ -120,6 +120,30 @@ db-create: ## Create the service database if missing (make db-create SERVICE=pay
 		"SELECT 1 FROM pg_database WHERE datname = '$(DB_NAME)'" | grep -q 1 \
 		&& echo "database $(DB_NAME) exists" \
 		|| docker compose exec -T postgres createdb -U $(POSTGRES_USER) $(DB_NAME)
+
+# ---------------------------------------------------------------------------
+##@ Observability (Prometheus, Tempo, Grafana — compose profile "obs")
+# ---------------------------------------------------------------------------
+PROMETHEUS_IMAGE := prom/prometheus:v3.8.0
+PROM_DIR         := $(CURDIR)/compose/observability/prometheus
+
+.PHONY: obs-up
+obs-up: ## Start the infrastructure plus Prometheus :19090, Tempo :4318, Grafana http://localhost:3000
+	docker compose --profile obs up -d --wait
+	@echo "Grafana: http://localhost:3000 — set OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 in services/*/.env to send traces"
+
+.PHONY: obs-down
+obs-down: ## Stop only the observability stack (keep its data)
+	docker compose --profile obs stop prometheus tempo grafana
+
+.PHONY: obs-reload
+obs-reload: ## Reload Prometheus config and rules after editing compose/observability/prometheus
+	curl -fsS -X POST http://localhost:$${PROMETHEUS_PORT:-19090}/-/reload && echo reloaded
+
+.PHONY: rules-test
+rules-test: ## Check the Prometheus config and unit-test the SLO / alert rules with promtool
+	docker run --rm -v $(PROM_DIR):/etc/prometheus:ro --entrypoint promtool $(PROMETHEUS_IMAGE) check config /etc/prometheus/prometheus.yml
+	docker run --rm -v $(PROM_DIR):/etc/prometheus:ro --entrypoint promtool $(PROMETHEUS_IMAGE) test rules /etc/prometheus/tests/slo_test.yml
 
 # ---------------------------------------------------------------------------
 ##@ Development
@@ -243,6 +267,24 @@ chaos-saga: ## Kill payment mid-checkout, restart it, verify consistency (uses i
 	cd loadtest/sagachaos && go run . -root $(CURDIR) -down 5s $(ARGS)
 	@echo "==> scenario 2: long outage — the saga gives up: orders fail, charges are refunded"
 	cd loadtest/sagachaos && go run . -root $(CURDIR) -down 40s $(ARGS)
+
+BENCH ?= .
+COUNT ?= 1
+BENCHSTAT_VERSION := v0.0.0-20261117185222-4febdb082b2c
+
+.PHONY: bench
+bench: ## Go benchmarks of every module (BENCH=regex COUNT=6; save two runs and compare with `make benchstat`)
+	@for d in $(MODULES); do (cd $$d && go test -short -run '^$$' -bench '$(BENCH)' -benchmem -count $(COUNT) ./... | { grep -Ev '^(\?|ok|PASS)|no test files' || true; }); done
+
+.PHONY: benchstat
+benchstat: ## Compare two benchmark outputs: make benchstat old=old.txt new=new.txt
+	go run golang.org/x/perf/cmd/benchstat@$(BENCHSTAT_VERSION) $(old) $(new)
+
+.PHONY: checkout-latency
+checkout-latency: ## Measure confirm → confirmed of sequential checkouts + idle DB load (own DBs; ARGS="-orders 100")
+	$(MAKE) build-bin SERVICE=booking
+	$(MAKE) build-bin SERVICE=payment
+	cd loadtest/sagachaos && go run . -root $(CURDIR) -scenario latency -orders 50 $(ARGS)
 
 .PHONY: ws-fanout
 ws-fanout: ## Realtime: memory of N WebSocket connections + fan-out latency of one update (needs `make up`; ARGS="-conns 10000")

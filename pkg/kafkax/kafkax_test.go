@@ -23,7 +23,7 @@ var cluster *redpandatest.Cluster
 
 func TestMain(m *testing.M) {
 	flag.Parse()
-	tracing.Setup("kafkax-test")
+	_, _ = tracing.Setup(context.Background(), "kafkax-test")
 	if testing.Short() {
 		os.Exit(m.Run()) // only the tests that need no Docker run (they check testing.Short)
 	}

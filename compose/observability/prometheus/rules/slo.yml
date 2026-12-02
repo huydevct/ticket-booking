@@ -1,0 +1,230 @@
+# SLOs and multi-window, multi-burn-rate alerts (Google SRE workbook, chapter 5).
+# The blocks of one SLO differ only in the window: keep them in sync. Tests: ../tests/slo_test.yml (make rules-test).
+#
+# For every SLO:
+#   slo:objective:ratio          the target, e.g. 0.999 (error budget = 1 - objective = 0.1 % of requests over 30 days)
+#   slo:sli_error:ratio_rate<W>  share of bad events over window W
+#
+# Burn rate = error ratio / error budget. Burning at 1 spends exactly the budget in 30 days;
+# at 14.4 it spends 2 % of it in one hour. Each alert needs a long window (enough evidence) AND a
+# short one (still happening — so it resolves quickly after a fix).
+groups:
+  - name: slo-booking-api-availability
+    # booking API: share of /v1 requests answered with 5xx. 4xx (bad input, 409 seat taken, 429) are the client's, not ours.
+    rules:
+      - record: slo:objective:ratio
+        expr: vector(0.999)
+        labels:
+          slo: booking-api-availability
+      - record: slo:sli_error:ratio_rate5m
+        expr: |
+          (sum(rate(http_server_requests_total{job="booking-api",route=~"/v1/.+",code=~"5.."}[5m])) or vector(0))
+          /
+          sum(rate(http_server_requests_total{job="booking-api",route=~"/v1/.+"}[5m]))
+        labels:
+          slo: booking-api-availability
+      - record: slo:sli_error:ratio_rate30m
+        expr: |
+          (sum(rate(http_server_requests_total{job="booking-api",route=~"/v1/.+",code=~"5.."}[30m])) or vector(0))
+          /
+          sum(rate(http_server_requests_total{job="booking-api",route=~"/v1/.+"}[30m]))
+        labels:
+          slo: booking-api-availability
+      - record: slo:sli_error:ratio_rate1h
+        expr: |
+          (sum(rate(http_server_requests_total{job="booking-api",route=~"/v1/.+",code=~"5.."}[1h])) or vector(0))
+          /
+          sum(rate(http_server_requests_total{job="booking-api",route=~"/v1/.+"}[1h]))
+        labels:
+          slo: booking-api-availability
+      - record: slo:sli_error:ratio_rate2h
+        expr: |
+          (sum(rate(http_server_requests_total{job="booking-api",route=~"/v1/.+",code=~"5.."}[2h])) or vector(0))
+          /
+          sum(rate(http_server_requests_total{job="booking-api",route=~"/v1/.+"}[2h]))
+        labels:
+          slo: booking-api-availability
+      - record: slo:sli_error:ratio_rate6h
+        expr: |
+          (sum(rate(http_server_requests_total{job="booking-api",route=~"/v1/.+",code=~"5.."}[6h])) or vector(0))
+          /
+          sum(rate(http_server_requests_total{job="booking-api",route=~"/v1/.+"}[6h]))
+        labels:
+          slo: booking-api-availability
+      - record: slo:sli_error:ratio_rate1d
+        expr: |
+          (sum(rate(http_server_requests_total{job="booking-api",route=~"/v1/.+",code=~"5.."}[1d])) or vector(0))
+          /
+          sum(rate(http_server_requests_total{job="booking-api",route=~"/v1/.+"}[1d]))
+        labels:
+          slo: booking-api-availability
+      - record: slo:sli_error:ratio_rate3d
+        expr: |
+          (sum(rate(http_server_requests_total{job="booking-api",route=~"/v1/.+",code=~"5.."}[3d])) or vector(0))
+          /
+          sum(rate(http_server_requests_total{job="booking-api",route=~"/v1/.+"}[3d]))
+        labels:
+          slo: booking-api-availability
+  - name: slo-booking-api-latency
+    # booking API: share of /v1 requests slower than 500 ms (0.5 must be a histogram bucket).
+    rules:
+      - record: slo:objective:ratio
+        expr: vector(0.99)
+        labels:
+          slo: booking-api-latency
+      - record: slo:sli_error:ratio_rate5m
+        expr: |
+          (sum(rate(http_server_request_duration_seconds_count{job="booking-api",route=~"/v1/.+"}[5m])) - sum(rate(http_server_request_duration_seconds_bucket{job="booking-api",route=~"/v1/.+",le="0.5"}[5m])))
+          /
+          sum(rate(http_server_request_duration_seconds_count{job="booking-api",route=~"/v1/.+"}[5m]))
+        labels:
+          slo: booking-api-latency
+      - record: slo:sli_error:ratio_rate30m
+        expr: |
+          (sum(rate(http_server_request_duration_seconds_count{job="booking-api",route=~"/v1/.+"}[30m])) - sum(rate(http_server_request_duration_seconds_bucket{job="booking-api",route=~"/v1/.+",le="0.5"}[30m])))
+          /
+          sum(rate(http_server_request_duration_seconds_count{job="booking-api",route=~"/v1/.+"}[30m]))
+        labels:
+          slo: booking-api-latency
+      - record: slo:sli_error:ratio_rate1h
+        expr: |
+          (sum(rate(http_server_request_duration_seconds_count{job="booking-api",route=~"/v1/.+"}[1h])) - sum(rate(http_server_request_duration_seconds_bucket{job="booking-api",route=~"/v1/.+",le="0.5"}[1h])))
+          /
+          sum(rate(http_server_request_duration_seconds_count{job="booking-api",route=~"/v1/.+"}[1h]))
+        labels:
+          slo: booking-api-latency
+      - record: slo:sli_error:ratio_rate2h
+        expr: |
+          (sum(rate(http_server_request_duration_seconds_count{job="booking-api",route=~"/v1/.+"}[2h])) - sum(rate(http_server_request_duration_seconds_bucket{job="booking-api",route=~"/v1/.+",le="0.5"}[2h])))
+          /
+          sum(rate(http_server_request_duration_seconds_count{job="booking-api",route=~"/v1/.+"}[2h]))
+        labels:
+          slo: booking-api-latency
+      - record: slo:sli_error:ratio_rate6h
+        expr: |
+          (sum(rate(http_server_request_duration_seconds_count{job="booking-api",route=~"/v1/.+"}[6h])) - sum(rate(http_server_request_duration_seconds_bucket{job="booking-api",route=~"/v1/.+",le="0.5"}[6h])))
+          /
+          sum(rate(http_server_request_duration_seconds_count{job="booking-api",route=~"/v1/.+"}[6h]))
+        labels:
+          slo: booking-api-latency
+      - record: slo:sli_error:ratio_rate1d
+        expr: |
+          (sum(rate(http_server_request_duration_seconds_count{job="booking-api",route=~"/v1/.+"}[1d])) - sum(rate(http_server_request_duration_seconds_bucket{job="booking-api",route=~"/v1/.+",le="0.5"}[1d])))
+          /
+          sum(rate(http_server_request_duration_seconds_count{job="booking-api",route=~"/v1/.+"}[1d]))
+        labels:
+          slo: booking-api-latency
+      - record: slo:sli_error:ratio_rate3d
+        expr: |
+          (sum(rate(http_server_request_duration_seconds_count{job="booking-api",route=~"/v1/.+"}[3d])) - sum(rate(http_server_request_duration_seconds_bucket{job="booking-api",route=~"/v1/.+",le="0.5"}[3d])))
+          /
+          sum(rate(http_server_request_duration_seconds_count{job="booking-api",route=~"/v1/.+"}[3d]))
+        labels:
+          slo: booking-api-latency
+  - name: slo-payment-api-availability
+    # payment gRPC API: share of calls failing on the server's side (not InvalidArgument, NotFound, …); health checks excluded.
+    rules:
+      - record: slo:objective:ratio
+        expr: vector(0.999)
+        labels:
+          slo: payment-api-availability
+      - record: slo:sli_error:ratio_rate5m
+        expr: |
+          (sum(rate(grpc_server_handled_total{job="payment-api",grpc_method!~"/grpc\\..+",grpc_code=~"Unknown|Internal|Unavailable|DeadlineExceeded|DataLoss|Unimplemented"}[5m])) or vector(0))
+          /
+          sum(rate(grpc_server_handled_total{job="payment-api",grpc_method!~"/grpc\\..+"}[5m]))
+        labels:
+          slo: payment-api-availability
+      - record: slo:sli_error:ratio_rate30m
+        expr: |
+          (sum(rate(grpc_server_handled_total{job="payment-api",grpc_method!~"/grpc\\..+",grpc_code=~"Unknown|Internal|Unavailable|DeadlineExceeded|DataLoss|Unimplemented"}[30m])) or vector(0))
+          /
+          sum(rate(grpc_server_handled_total{job="payment-api",grpc_method!~"/grpc\\..+"}[30m]))
+        labels:
+          slo: payment-api-availability
+      - record: slo:sli_error:ratio_rate1h
+        expr: |
+          (sum(rate(grpc_server_handled_total{job="payment-api",grpc_method!~"/grpc\\..+",grpc_code=~"Unknown|Internal|Unavailable|DeadlineExceeded|DataLoss|Unimplemented"}[1h])) or vector(0))
+          /
+          sum(rate(grpc_server_handled_total{job="payment-api",grpc_method!~"/grpc\\..+"}[1h]))
+        labels:
+          slo: payment-api-availability
+      - record: slo:sli_error:ratio_rate2h
+        expr: |
+          (sum(rate(grpc_server_handled_total{job="payment-api",grpc_method!~"/grpc\\..+",grpc_code=~"Unknown|Internal|Unavailable|DeadlineExceeded|DataLoss|Unimplemented"}[2h])) or vector(0))
+          /
+          sum(rate(grpc_server_handled_total{job="payment-api",grpc_method!~"/grpc\\..+"}[2h]))
+        labels:
+          slo: payment-api-availability
+      - record: slo:sli_error:ratio_rate6h
+        expr: |
+          (sum(rate(grpc_server_handled_total{job="payment-api",grpc_method!~"/grpc\\..+",grpc_code=~"Unknown|Internal|Unavailable|DeadlineExceeded|DataLoss|Unimplemented"}[6h])) or vector(0))
+          /
+          sum(rate(grpc_server_handled_total{job="payment-api",grpc_method!~"/grpc\\..+"}[6h]))
+        labels:
+          slo: payment-api-availability
+      - record: slo:sli_error:ratio_rate1d
+        expr: |
+          (sum(rate(grpc_server_handled_total{job="payment-api",grpc_method!~"/grpc\\..+",grpc_code=~"Unknown|Internal|Unavailable|DeadlineExceeded|DataLoss|Unimplemented"}[1d])) or vector(0))
+          /
+          sum(rate(grpc_server_handled_total{job="payment-api",grpc_method!~"/grpc\\..+"}[1d]))
+        labels:
+          slo: payment-api-availability
+      - record: slo:sli_error:ratio_rate3d
+        expr: |
+          (sum(rate(grpc_server_handled_total{job="payment-api",grpc_method!~"/grpc\\..+",grpc_code=~"Unknown|Internal|Unavailable|DeadlineExceeded|DataLoss|Unimplemented"}[3d])) or vector(0))
+          /
+          sum(rate(grpc_server_handled_total{job="payment-api",grpc_method!~"/grpc\\..+"}[3d]))
+        labels:
+          slo: payment-api-availability
+
+  - name: slo-alerts
+    rules:
+      - alert: SLOBurnRateHigh
+        expr: |
+          (slo:sli_error:ratio_rate1h > on (slo) group_left () (14.4 * (1 - slo:objective:ratio)))
+          and on (slo)
+          (slo:sli_error:ratio_rate5m > on (slo) group_left () (14.4 * (1 - slo:objective:ratio)))
+        for: 2m
+        labels:
+          severity: page
+          window: 1h
+        annotations:
+          summary: "{{ $labels.slo }} burns its error budget 14.4x too fast (1h/5m windows)"
+          description: "At this rate 2% of the 30-day error budget in 1 hour. Find the failing or slow route in the 'Ticket booking — RED' dashboard, click an exemplar, read the trace."
+      - alert: SLOBurnRateHigh
+        expr: |
+          (slo:sli_error:ratio_rate6h > on (slo) group_left () (6 * (1 - slo:objective:ratio)))
+          and on (slo)
+          (slo:sli_error:ratio_rate30m > on (slo) group_left () (6 * (1 - slo:objective:ratio)))
+        for: 2m
+        labels:
+          severity: page
+          window: 6h
+        annotations:
+          summary: "{{ $labels.slo }} burns its error budget 6x too fast (6h/30m windows)"
+          description: "At this rate 5% of the 30-day error budget in 6 hours. Find the failing or slow route in the 'Ticket booking — RED' dashboard, click an exemplar, read the trace."
+      - alert: SLOBurnRateHigh
+        expr: |
+          (slo:sli_error:ratio_rate1d > on (slo) group_left () (3 * (1 - slo:objective:ratio)))
+          and on (slo)
+          (slo:sli_error:ratio_rate2h > on (slo) group_left () (3 * (1 - slo:objective:ratio)))
+        for: 15m
+        labels:
+          severity: ticket
+          window: 1d
+        annotations:
+          summary: "{{ $labels.slo }} burns its error budget 3x too fast (1d/2h windows)"
+          description: "At this rate 10% of the 30-day error budget in 1 day. Find the failing or slow route in the 'Ticket booking — RED' dashboard, click an exemplar, read the trace."
+      - alert: SLOBurnRateHigh
+        expr: |
+          (slo:sli_error:ratio_rate3d > on (slo) group_left () (1 * (1 - slo:objective:ratio)))
+          and on (slo)
+          (slo:sli_error:ratio_rate6h > on (slo) group_left () (1 * (1 - slo:objective:ratio)))
+        for: 15m
+        labels:
+          severity: ticket
+          window: 3d
+        annotations:
+          summary: "{{ $labels.slo }} burns its error budget 1x too fast (3d/6h windows)"
+          description: "At this rate the whole error budget in 30 days, if it goes on. Find the failing or slow route in the 'Ticket booking — RED' dashboard, click an exemplar, read the trace."

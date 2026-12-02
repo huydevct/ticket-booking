@@ -105,7 +105,7 @@ type Kafka struct {
 
 // Outbox configures the outbox relay.
 type Outbox struct {
-	PollInterval time.Duration `env:"OUTBOX_POLL_INTERVAL" envDefault:"200ms"`
+	PollInterval time.Duration `env:"OUTBOX_POLL_INTERVAL" envDefault:"1s"` // safety net: the relay wakes on NOTIFY
 	BatchSize    int           `env:"OUTBOX_BATCH_SIZE"    envDefault:"100"`
 }
 

@@ -21,6 +21,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	bookingv1 "github.com/huydevct/ticket-booking/gen/go/booking/v1"
+	"github.com/huydevct/ticket-booking/pkg/admin"
 	"github.com/huydevct/ticket-booking/pkg/kafkax"
 	"github.com/huydevct/ticket-booking/pkg/testkit/redpandatest"
 	"github.com/huydevct/ticket-booking/services/realtime/internal/config"
@@ -65,7 +66,7 @@ func startReplica(t *testing.T, topic string) *replica {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := server.New(cfg, reader, server.NewRegistry(), slog.New(slog.DiscardHandler))
+	srv := server.New(cfg, reader, admin.NewRegistry(), slog.New(slog.DiscardHandler))
 	ctx, cancel := context.WithCancel(context.Background())
 	var feedDone sync.WaitGroup
 	feedDone.Go(func() { srv.Feed.Run(ctx) })

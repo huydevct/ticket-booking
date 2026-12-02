@@ -14,6 +14,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/huydevct/ticket-booking/pkg/admin"
 	"github.com/huydevct/ticket-booking/pkg/clock"
 	"github.com/huydevct/ticket-booking/pkg/logx"
 	"github.com/huydevct/ticket-booking/pkg/tracing"
@@ -42,8 +43,11 @@ func run() error {
 	}
 	logger := logx.New(os.Stdout, cfg.LogLevel)
 	slog.SetDefault(logger)
-	shutdownTracing := tracing.Setup("booking-api")
-	defer func() { _ = shutdownTracing(context.Background()) }()
+	shutdownTracing, err := tracing.Setup(ctx, "booking-api")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = shutdownTracing(context.Background()) }() // flushes buffered spans
 
 	connectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	pool, err := postgres.Connect(connectCtx, cfg.DB.URL, cfg.DB.MaxConns)
@@ -73,6 +77,7 @@ func run() error {
 		Clock:          clock.System{},
 		Logger:         logger,
 		PasswordParams: authn.DefaultArgon2idParams,
+		Registry:       admin.NewRegistry(),
 	})
 	if err != nil {
 		return err
@@ -88,14 +93,22 @@ func run() error {
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
 
-	serveErr := make(chan error, 1)
+	adminSrv := &http.Server{Addr: cfg.HTTP.AdminAddr, Handler: app.Admin, ReadHeaderTimeout: 5 * time.Second}
+
+	serveErr := make(chan error, 2)
 	go func() {
-		logger.Info("booking-api listening", slog.String("addr", cfg.HTTP.Addr), slog.Bool("docs", cfg.DocsEnabled),
-			slog.String("hold_strategy", app.Orders.HolderName()))
+		logger.Info("booking-api listening", slog.String("addr", cfg.HTTP.Addr), slog.String("admin", cfg.HTTP.AdminAddr),
+			slog.Bool("docs", cfg.DocsEnabled), slog.String("hold_strategy", app.Orders.HolderName()),
+			slog.Bool("trace_export", tracing.Exporting()))
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 			serveErr <- err
 		}
-		close(serveErr)
+	}()
+	go func() {
+		// pprof is served here: the admin port must never be exposed publicly.
+		if err := adminSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- fmt.Errorf("admin server: %w", err)
+		}
 	}()
 
 	select {
@@ -118,6 +131,7 @@ func run() error {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("graceful shutdown: %w", err)
 	}
+	_ = adminSrv.Shutdown(shutdownCtx) // last, so /metrics can be scraped while draining
 	logger.Info("shutdown complete")
 	return nil
 }

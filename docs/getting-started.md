@@ -69,10 +69,21 @@ The API alone is enough for everything except paying: confirm then returns `202`
 | http://localhost:8000/docs | Swagger UI — try every endpoint from the browser |
 | http://localhost:8000/openapi.yaml | OpenAPI spec |
 | http://localhost:8000/readyz | Readiness (checks the database) |
+| http://localhost:9095/metrics | booking API metrics (requests per route, latency with exemplars); `/debug/pprof/` for profiles |
 | http://localhost:9093/metrics | booking worker metrics (outbox, consumer, saga) |
 | http://localhost:8080 | Redpanda Console — topics `payment.commands`, `payment.events`, `booking.seat-events`, consumer groups |
 | ws://localhost:8085/v1/events/{id}/seats/live | Live seat map ([realtime.md](realtime.md#protocol)) |
 | http://localhost:9094/metrics | realtime metrics (connections, drops, fan-out delay) |
+
+### Traces, metrics and dashboards (optional)
+
+```bash
+make obs-up      # adds Prometheus :19090, Tempo :4318, Grafana :3000
+```
+
+Uncomment `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318` in each `services/*/.env` and restart the processes. Grafana
+(http://localhost:3000, no login) has the **Ticket booking — RED** dashboard; Explore → Tempo finds traces, or paste the `X-Trace-ID`
+of any response. Walkthrough: [observability.md › From a slow request to the slow span](observability.md#from-a-slow-request-to-the-slow-span).
 
 Stop with `Ctrl+C` — the server shuts down gracefully (in-flight requests finish). Press `Ctrl+C` twice to force quit.
 
@@ -187,6 +198,10 @@ make clean   # remove coverage/, dist/
 | `429 Too Many Requests` | Per-user rate limit — wait `Retry-After`; raise or disable (`RATE_LIMIT_BURST=0`) for local experiments |
 | No live seat updates | The booking worker must run (its relay publishes the seat events) and realtime must reach Kafka (`localhost:9094/readyz`). A WebSocket from a browser page on another origin needs `WS_ALLOWED_ORIGINS` |
 | `KAFKA_BROKERS: required environment variable` | Old `.env` → copy the new keys from `.env.example` |
+| `admin server: listen tcp :9095: bind: address already in use` | Another booking API is running, or set `ADMIN_ADDR` in `services/booking/.env` |
+| No traces in Grafana / Tempo | `OTEL_EXPORTER_OTLP_ENDPOINT` is not set in the process's `.env` (the booking API logs `trace_export=false` at start-up), or `make obs-up` is not running |
+| Prometheus target `DOWN` (http://localhost:19090/targets) | That process is not running locally; Prometheus reaches the host as `host.docker.internal` |
+| Exemplar dots missing on the dashboard | Traces are not sampled (`OTEL_TRACES_SAMPLER`), or the panel's *Exemplars* toggle is off |
 | Tests fail with `Cannot connect to the Docker daemon` | Start Docker, or run `make test-unit` |
 | `go: command not found` when running `make` | Go is not on your shell's `PATH` |
 | `permission denied ... docker.sock` | `sudo usermod -aG docker $USER`, then log in again |

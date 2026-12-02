@@ -13,8 +13,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/huydevct/ticket-booking/pkg/admin"
 	"github.com/huydevct/ticket-booking/pkg/clock"
 	"github.com/huydevct/ticket-booking/pkg/logx"
+	"github.com/huydevct/ticket-booking/pkg/tracing"
 	"github.com/huydevct/ticket-booking/services/payment/internal/adapter/postgres"
 	"github.com/huydevct/ticket-booking/services/payment/internal/config"
 	"github.com/huydevct/ticket-booking/services/payment/internal/server"
@@ -37,6 +39,11 @@ func run() error {
 	}
 	logger := logx.New(os.Stdout, cfg.LogLevel)
 	slog.SetDefault(logger)
+	shutdownTracing, err := tracing.Setup(ctx, "payment-api")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = shutdownTracing(context.Background()) }()
 
 	connectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	pool, err := postgres.Connect(connectCtx, cfg.DB.URL, cfg.DB.MaxConns)
@@ -46,7 +53,7 @@ func run() error {
 	}
 	defer pool.Close()
 
-	srv, err := server.New(server.Deps{Config: cfg, Pool: pool, Clock: clock.System{}, Logger: logger, Registry: server.NewRegistry()})
+	srv, err := server.New(server.Deps{Config: cfg, Pool: pool, Clock: clock.System{}, Logger: logger, Registry: admin.NewRegistry()})
 	if err != nil {
 		return err
 	}

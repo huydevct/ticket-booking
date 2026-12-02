@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/huydevct/ticket-booking/pkg/logx"
+	"github.com/huydevct/ticket-booking/pkg/tracing"
 	"github.com/huydevct/ticket-booking/services/payment/internal/config"
 	"github.com/huydevct/ticket-booking/services/payment/internal/mockbank"
 )
@@ -33,11 +34,17 @@ func run() error {
 		return err
 	}
 	logger := logx.New(os.Stdout, cfg.LogLevel)
+	shutdownTracing, err := tracing.Setup(ctx, "mockbank")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = shutdownTracing(context.Background()) }()
 	bank, err := mockbank.New(cfg.Faults(), logger)
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{Addr: cfg.Addr, Handler: bank, ReadHeaderTimeout: 5 * time.Second}
+	// The server span shows the bank's injected latency and hangs inside the payment worker's trace.
+	srv := &http.Server{Addr: cfg.Addr, Handler: tracing.Handler(bank, "mockbank"), ReadHeaderTimeout: 5 * time.Second}
 	errc := make(chan error, 1)
 	go func() {
 		logger.Info("mockbank listening", slog.String("addr", cfg.Addr), slog.Any("faults", cfg.Faults()))

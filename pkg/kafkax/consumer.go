@@ -218,9 +218,7 @@ func (c *Consumer) process(ctx context.Context, cl *kgo.Client, r *kgo.Record, r
 		return false
 	}
 	attempt := m.Attempt()
-	start := time.Now()
 	err := c.handle(ctx, m, attempt)
-	c.cfg.Metrics.observe(c.cfg.Topic, time.Since(start))
 	if err == nil {
 		c.cfg.Metrics.count(c.cfg.Topic, "ok")
 		return true
@@ -272,6 +270,7 @@ func (c *Consumer) handle(ctx context.Context, m Message, attempt int) (err erro
 			tracing.String("messaging.message.id", m.ID),
 			tracing.String("messaging.kafka.message.key", m.Key),
 		))
+	start := time.Now()
 	defer func() {
 		if rec := recover(); rec != nil {
 			err = fmt.Errorf("handler panic: %v", rec)
@@ -282,6 +281,7 @@ func (c *Consumer) handle(ctx context.Context, m Message, attempt int) (err erro
 			span.SetStatus(codes.Error, err.Error())
 		}
 		span.End()
+		c.cfg.Metrics.observe(hctx, c.cfg.Topic, time.Since(start))
 	}()
 	c.cfg.Logger.DebugContext(hctx, "handling message", slog.String("type", m.Type), slog.String("key", m.Key),
 		slog.String("message_id", m.ID), slog.Int("attempt", attempt))
@@ -363,8 +363,8 @@ func (m *Metrics) count(topic, outcome string) {
 	}
 }
 
-func (m *Metrics) observe(topic string, d time.Duration) {
+func (m *Metrics) observe(ctx context.Context, topic string, d time.Duration) {
 	if m != nil {
-		m.duration.WithLabelValues(topic).Observe(d.Seconds())
+		tracing.Observe(ctx, m.duration.WithLabelValues(topic), d.Seconds())
 	}
 }

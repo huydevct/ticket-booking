@@ -12,6 +12,10 @@
 //  4. restart payment: it works through the backlog (charges, then refunds)
 //  5. wait until every saga has finished, then check the invariants across both databases
 //
+// With -scenario latency it measures instead (Phase 6, ADR-0016): sequential checkouts against a
+// healthy payment service, the time from confirm (202) to "confirmed", and how many transactions per
+// second the idle system costs PostgreSQL.
+//
 // It uses its own databases (booking_chaos, payment_chaos: dropped and re-created on each run, then
 // migrated with bin/goose), so your local dev data is left alone. Kafka (Redpanda) is shared with
 // the dev stack: stop any locally running booking/payment worker first.
@@ -57,11 +61,20 @@ var (
 	downFor  = flag.Duration("down", 5*time.Second, "how long payment stays down")
 	stepTime = flag.Duration("step-timeout", 5*time.Second, "SAGA_STEP_TIMEOUT (the saga gives up after 4 steps)")
 	settle   = flag.Duration("settle-timeout", 3*time.Minute, "how long to wait for every saga to finish")
+	scenario = flag.String("scenario", "chaos", "chaos (kill payment mid-checkout) or latency (measure checkout latency)")
+	outboxPI = flag.String("outbox-poll", "", "OUTBOX_POLL_INTERVAL for both workers (default: the services' default; chaos: 100ms)")
 )
 
 func main() {
 	flag.Parse()
 	log.SetFlags(log.Ltime)
+	if *scenario == "latency" {
+		if err := runLatency(); err != nil {
+			log.Printf("FAIL: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		log.Printf("FAIL: %v", err)
 		os.Exit(1)
@@ -71,13 +84,8 @@ func main() {
 
 func run() error {
 	ctx := context.Background()
-	if get(ctx, apiURL+"/healthz") == nil {
-		return errors.New("port 18000 is in use")
-	}
-	for _, port := range []string{"9090", "9091", "9092", "9093", "9200"} {
-		if get(ctx, "http://localhost:"+port+"/healthz") == nil {
-			return fmt.Errorf("port %s is in use — stop the running payment/booking processes first", port)
-		}
+	if err := portsFree(ctx); err != nil {
+		return err
 	}
 	log.Print("==> creating fresh databases booking_chaos and payment_chaos")
 	if err := freshDB(ctx, "booking_chaos", "services/booking/migrations"); err != nil {
@@ -150,6 +158,19 @@ func run() error {
 	return verify(ctx, bdb, pdb)
 }
 
+// portsFree fails if one of the ports the binaries listen on is taken.
+func portsFree(ctx context.Context) error {
+	if get(ctx, apiURL+"/healthz") == nil {
+		return errors.New("port 18000 is in use")
+	}
+	for _, port := range []string{"9090", "9091", "9092", "9093", "9095", "9200"} {
+		if get(ctx, "http://localhost:"+port+"/healthz") == nil {
+			return fmt.Errorf("port %s is in use — stop the running payment/booking processes first", port)
+		}
+	}
+	return nil
+}
+
 // ---- processes ----
 
 type procs struct {
@@ -165,16 +186,29 @@ func newProcs() *procs {
 	step := stepTime.String()
 	booking := []string{"DATABASE_URL=" + bookingDB, "SAGA_STEP_TIMEOUT=" + step, "SAGA_MAX_ATTEMPTS=3", "LOG_LEVEL=info"}
 	payment := []string{"DATABASE_URL=" + paymentDB, "BANK_URL=http://localhost:9200", "LOG_LEVEL=info"}
-	kafka := []string{"KAFKA_BROKERS=localhost:19092", "KAFKA_CONSUMER_RETRY_DELAY=1s", "OUTBOX_POLL_INTERVAL=100ms"}
+	kafka := []string{"KAFKA_BROKERS=localhost:19092", "KAFKA_CONSUMER_RETRY_DELAY=1s"}
+	switch {
+	case *outboxPI != "":
+		kafka = append(kafka, "OUTBOX_POLL_INTERVAL="+*outboxPI)
+	case *scenario == "chaos":
+		kafka = append(kafka, "OUTBOX_POLL_INTERVAL=100ms")
+	}
+	mockbank := []string{
+		// 10% of bank calls fail before, 5% after processing; a few hang: unknown outcomes too.
+		"MOCKBANK_ADDR=:9200", "MOCKBANK_LATENCY_MAX=100ms", "MOCKBANK_FAIL_BEFORE_RATE=0.10",
+		"MOCKBANK_FAIL_AFTER_RATE=0.05", "MOCKBANK_HANG_RATE=0.03", "MOCKBANK_HANG_DURATION=5s", "LOG_LEVEL=warn",
+	}
+	if *scenario == "latency" { // a healthy, fast bank: what is left is our own latency
+		mockbank = []string{
+			"MOCKBANK_ADDR=:9200", "MOCKBANK_LATENCY_MIN=10ms", "MOCKBANK_LATENCY_MAX=10ms", "MOCKBANK_FAIL_BEFORE_RATE=0",
+			"MOCKBANK_FAIL_AFTER_RATE=0", "MOCKBANK_HANG_RATE=0", "LOG_LEVEL=warn",
+		}
+	}
 	return &procs{
 		running: map[string]*exec.Cmd{},
 		logDir:  logDir,
 		env: map[string][]string{
-			// 10% of bank calls fail before, 5% after processing; a few hang: unknown outcomes too.
-			"payment-mockbank": {
-				"MOCKBANK_ADDR=:9200", "MOCKBANK_LATENCY_MAX=100ms", "MOCKBANK_FAIL_BEFORE_RATE=0.10",
-				"MOCKBANK_FAIL_AFTER_RATE=0.05", "MOCKBANK_HANG_RATE=0.03", "MOCKBANK_HANG_DURATION=5s", "LOG_LEVEL=warn",
-			},
+			"payment-mockbank": mockbank,
 			"payment-api": append([]string{
 				"INTERNAL_AUTH_SECRET=" + svcSecret, "GRPC_ADDR=:9090", "ADMIN_ADDR=:9091",
 				"BANK_ATTEMPT_TIMEOUT=1s",

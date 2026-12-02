@@ -33,7 +33,7 @@ func TestMain(m *testing.M) {
 		fmt.Println("skipping outbox tests in -short mode (they need Docker)")
 		os.Exit(0)
 	}
-	tracing.Setup("outbox-test")
+	_, _ = tracing.Setup(context.Background(), "outbox-test")
 	ctx := context.Background()
 	ctr, err := tcpostgres.Run(ctx, "postgres:18.7-alpine", tcpostgres.WithDatabase("outbox_test"),
 		tcpostgres.WithUsername("test"), tcpostgres.WithPassword("test"), tcpostgres.BasicWaitStrategies())

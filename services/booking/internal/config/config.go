@@ -94,7 +94,7 @@ type Kafka struct {
 
 // Outbox configures the outbox relay.
 type Outbox struct {
-	PollInterval time.Duration `env:"OUTBOX_POLL_INTERVAL" envDefault:"200ms"`
+	PollInterval time.Duration `env:"OUTBOX_POLL_INTERVAL" envDefault:"1s"` // safety net: the relay wakes on NOTIFY
 	BatchSize    int           `env:"OUTBOX_BATCH_SIZE"    envDefault:"100"`
 }
 
@@ -168,7 +168,9 @@ func LoadWorker() (Worker, error) {
 
 // HTTP configures the HTTP server.
 type HTTP struct {
-	Addr              string        `env:"HTTP_ADDR"                envDefault:":8000"`
+	Addr string `env:"HTTP_ADDR"                envDefault:":8000"`
+	// AdminAddr serves /metrics, /healthz, /readyz and /debug/pprof — internal only, never public.
+	AdminAddr         string        `env:"ADMIN_ADDR"               envDefault:":9095"`
 	ReadHeaderTimeout time.Duration `env:"HTTP_READ_HEADER_TIMEOUT" envDefault:"5s"`
 	ReadTimeout       time.Duration `env:"HTTP_READ_TIMEOUT"        envDefault:"15s"`
 	WriteTimeout      time.Duration `env:"HTTP_WRITE_TIMEOUT"       envDefault:"15s"`

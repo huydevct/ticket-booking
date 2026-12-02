@@ -20,7 +20,7 @@ func TestLoadDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.HTTP.Addr != ":8000" || cfg.Auth.AccessTokenTTL != 15*time.Minute || cfg.DB.MaxConns != 10 || !cfg.DocsEnabled ||
+	if cfg.HTTP.Addr != ":8000" || cfg.HTTP.AdminAddr != ":9095" || cfg.Auth.AccessTokenTTL != 15*time.Minute || cfg.DB.MaxConns != 10 || !cfg.DocsEnabled ||
 		cfg.Orders.HoldStrategy != "conditional" || cfg.Orders.HoldTTL != 10*time.Minute ||
 		cfg.Saga.StepTimeout != 30*time.Second || cfg.Saga.MaxAttempts != 3 ||
 		cfg.WaitingRoom.Batch != 50 || cfg.WaitingRoom.Interval != time.Second || cfg.WaitingRoom.AdmissionTTL != 10*time.Minute ||
@@ -69,7 +69,7 @@ func TestLoadWorker(t *testing.T) {
 		t.Fatalf("LoadWorker: %v", err)
 	}
 	if cfg.Interval != 5*time.Second || cfg.BatchSize != 100 || len(cfg.Kafka.Brokers) != 2 ||
-		cfg.Kafka.ConsumerMaxAttempts != 5 || cfg.Outbox.PollInterval != 200*time.Millisecond ||
+		cfg.Kafka.ConsumerMaxAttempts != 5 || cfg.Outbox.PollInterval != time.Second ||
 		cfg.Saga.StepTimeout != 30*time.Second || cfg.Payment.Addr != "" || cfg.AdminAddr != ":9093" {
 		t.Errorf("unexpected defaults: %+v", cfg)
 	}

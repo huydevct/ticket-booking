@@ -13,6 +13,7 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 
+	"github.com/huydevct/ticket-booking/pkg/tracing"
 	"github.com/huydevct/ticket-booking/services/booking/migrations"
 )
 
@@ -48,7 +49,13 @@ func Start(ctx context.Context) (*DB, error) {
 		db.Close()
 		return nil, err
 	}
-	db.Pool, err = pgxpool.New(ctx, db.URL)
+	pcfg, err := pgxpool.ParseConfig(db.URL)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("parse url: %w", err)
+	}
+	pcfg.ConnConfig.Tracer = tracing.NewPgxTracer() // as in production: SQL spans under the request span
+	db.Pool, err = pgxpool.NewWithConfig(ctx, pcfg)
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("open pool: %w", err)

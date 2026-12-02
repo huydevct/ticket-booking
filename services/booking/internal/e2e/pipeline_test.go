@@ -10,6 +10,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/protobuf/encoding/protojson"
 
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
+
 	bookingv1 "github.com/huydevct/ticket-booking/gen/go/booking/v1"
 	"github.com/huydevct/ticket-booking/pkg/kafkax"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/messaging"
@@ -87,6 +90,24 @@ func TestCheckoutThroughKafka(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, 30*time.Second, "order confirmed", func() bool { return e.order(alice, order.ID).Status == "confirmed" })
+
+	// One trace from the confirm request to the saga step: request span → outbox publish span
+	// (it lasts as long as the command waited in the outbox) → payment … → consume span of the event.
+	var publish, consume sdktrace.ReadOnlySpan
+	waitFor(t, 10*time.Second, "saga spans", func() bool {
+		for _, s := range traceSpans(traceID) {
+			switch s.Name() {
+			case "publish " + typeCharge:
+				publish = s
+			case "consume payment.v1.PaymentSucceeded":
+				consume = s
+			}
+		}
+		return publish != nil && consume != nil
+	})
+	if publish.SpanKind() != trace.SpanKindProducer || consume.Parent().SpanID() != publish.SpanContext().SpanID() {
+		t.Fatalf("consume span is not a child of the publish span: %v → %v", publish.SpanContext(), consume.Parent())
+	}
 	if st := e.seatStatus(eventID); st[seats[0]] != "sold" {
 		t.Fatalf("seat = %s", st[seats[0]])
 	}

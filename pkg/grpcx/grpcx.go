@@ -6,6 +6,8 @@
 //	RequestID → Logging → Metrics → Recovery → Auth → handler
 //
 // so a panic or an auth failure is still logged and counted with its final status code.
+// Add ServerTracing (a stats handler) for spans: it runs before every interceptor, so the span is
+// already in the context when they log or record metrics (trace_id in logs, exemplars).
 package grpcx
 
 import (

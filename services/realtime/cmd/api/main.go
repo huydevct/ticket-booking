@@ -14,8 +14,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/huydevct/ticket-booking/pkg/admin"
 	"github.com/huydevct/ticket-booking/pkg/kafkax"
 	"github.com/huydevct/ticket-booking/pkg/logx"
+	"github.com/huydevct/ticket-booking/pkg/tracing"
 	"github.com/huydevct/ticket-booking/services/realtime/internal/config"
 	"github.com/huydevct/ticket-booking/services/realtime/internal/server"
 )
@@ -37,6 +39,11 @@ func run() error {
 	}
 	logger := logx.New(os.Stdout, cfg.LogLevel)
 	slog.SetDefault(logger)
+	shutdownTracing, err := tracing.Setup(ctx, "realtime")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = shutdownTracing(context.Background()) }()
 
 	kcfg := kafkax.Config{Brokers: cfg.Kafka.Brokers, ClientID: "realtime"}
 	ensureCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -50,7 +57,7 @@ func run() error {
 	}
 	defer reader.Close()
 
-	srv := server.New(cfg, reader, server.NewRegistry(), logger)
+	srv := server.New(cfg, reader, admin.NewRegistry(), logger)
 
 	feedCtx, stopFeed := context.WithCancel(context.Background())
 	var feedDone sync.WaitGroup

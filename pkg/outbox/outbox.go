@@ -8,6 +8,10 @@
 // transaction as the handling, so a re-delivered message is recognised and skipped.
 //
 // Each service owns these tables in its own database; the schema is in SchemaSQL.
+//
+// Enqueue also sends a NOTIFY on NotifyChannel. PostgreSQL delivers it only when the transaction
+// commits (never for a rollback), and the relay LISTENs for it: a message is published right after
+// its transaction commits instead of at the next poll (ADR-0016).
 package outbox
 
 import (
@@ -23,6 +27,9 @@ import (
 	"github.com/huydevct/ticket-booking/pkg/logx"
 	"github.com/huydevct/ticket-booking/pkg/tracing"
 )
+
+// NotifyChannel is the LISTEN/NOTIFY channel that wakes the relay up.
+const NotifyChannel = "outbox_messages"
 
 // SchemaSQL creates the outbox and inbox tables. Services copy it into a goose migration
 // (migrations are per service); tests use it directly.
@@ -91,12 +98,17 @@ func (w Writer) Enqueue(ctx context.Context, db DBTX, msgs ...Message) error {
 			return fmt.Errorf("outbox: topic, key and type are required (got %q %q %q)", m.Topic, m.Key, m.Type)
 		}
 		_, err := db.Exec(ctx,
-			`INSERT INTO outbox_messages (message_id, topic, key, type, payload, headers, created_at)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			`-- name: OutboxEnqueue :exec
+			INSERT INTO outbox_messages (message_id, topic, key, type, payload, headers, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)`,
 			uuid.Must(uuid.NewV7()), m.Topic, m.Key, m.Type, m.Payload, hs, now().UTC())
 		if err != nil {
 			return fmt.Errorf("insert outbox message %s: %w", m.Type, err)
 		}
+	}
+	// Delivered at commit; several notifications of one transaction are folded into one.
+	if _, err := db.Exec(ctx, "-- name: OutboxNotify :exec\nSELECT pg_notify($1, '')", NotifyChannel); err != nil {
+		return fmt.Errorf("notify relay: %w", err)
 	}
 	return nil
 }
@@ -111,7 +123,8 @@ func Claim(ctx context.Context, db DBTX, consumer, messageID string, now time.Ti
 		return false, fmt.Errorf("inbox: message without an ID")
 	}
 	tag, err := db.Exec(ctx,
-		`INSERT INTO inbox_messages (consumer, message_id, processed_at) VALUES ($1, $2, $3)
+		`-- name: InboxClaim :exec
+		INSERT INTO inbox_messages (consumer, message_id, processed_at) VALUES ($1, $2, $3)
 		 ON CONFLICT DO NOTHING`, consumer, messageID, now.UTC())
 	if err != nil {
 		return false, fmt.Errorf("inbox claim: %w", err)
