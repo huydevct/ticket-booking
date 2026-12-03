@@ -209,11 +209,29 @@ Differences from local development:
 | `GOMEMLIMIT` | the container's memory limit (downward API) | Go GC works harder before the kernel would OOM-kill |
 | `GRPC_REFLECTION` | `false` | |
 | `LOG_LEVEL` | `info` (`debug` for booking in `overlays/local`) | |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | No trace backend in the cluster yet |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset locally; production: `http://otel-collector.infra.svc.cluster.local:4318` | Production sends traces to the OTel Collector → Grafana Cloud |
+| `WS_ALLOWED_ORIGINS` (realtime) | production: `<domain>,app.<domain>` (`overlays/prod/patches/realtime-origins.yaml`) | Browsers may open the WebSocket only from the site's pages |
 
 Makefile variables: `KIND_CLUSTER` (`ticket-booking`), `IMAGE_TAG` (`dev`), `SEATS` (`k8s-seed`, 100), and the pinned versions
 (`KIND_VERSION`, `KUBECTL_VERSION`, `TILT_VERSION`, `HELM_VERSION`, `*_CHART_VERSION`). Image build arguments: `SERVICE`
 (`booking`, `payment`, `realtime`), `VERSION` (git SHA → `service.version`).
+
+### Production (k3s)
+
+Secrets are SealedSecrets in git, created by `make seal-secrets` ([deployment.md › I6](deployment.md#i6-argo-cd-and-the-secrets)):
+
+| Secret | Namespace | Keys | Source |
+|---|---|---|---|
+| `booking-secrets` | `ticket-booking` | `JWT_SECRET`, `INTERNAL_AUTH_SECRET` | generated |
+| `payment-secrets` | `ticket-booking` | `INTERNAL_AUTH_SECRET` (same value) | generated |
+| `booking-db`, `payment-db` | `ticket-booking` and `ticket-booking-data` | `username`, `password` | generated, same password in both |
+| `cloudflared` | `infra` | `TUNNEL_TOKEN` | Cloudflare tunnel |
+| `grafana-cloud` | `infra` | `GRAFANA_CLOUD_OTLP_ENDPOINT`, `GRAFANA_CLOUD_INSTANCE_ID`, `GRAFANA_CLOUD_TOKEN` | Grafana Cloud |
+| `r2-backup` | `ticket-booking-data` | `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `REGION` (`auto`) | Cloudflare R2 token |
+
+Placeholders set once by `make prod-config DOMAIN=… R2_ACCOUNT_ID=…`: `example.com` (Argo CD URL and Ingress, API/WebSocket
+Ingress, allowed origins) and `R2_ACCOUNT_ID` (R2 endpoint in `deploy/k8s/data/prod/backup/backup.yaml`). Makefile: `PROD_CONTEXT`
+(`k3s-home`), `NAMES` (`seal-secrets`), `KUBESEAL_VERSION`; `deploy/k3s/install.sh`: `K3S_VERSION`; `host-setup.sh`: `LAN`.
 
 ## CI
 

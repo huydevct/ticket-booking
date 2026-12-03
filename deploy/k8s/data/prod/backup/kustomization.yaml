@@ -1,0 +1,17 @@
+# Continuous backup of `pg` to Cloudflare R2: every WAL segment as soon as it is complete (or every
+# 5 min) + a daily base backup, through the CloudNativePG barman-cloud plugin.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - backup.yaml # ObjectStore r2 + ScheduledBackup pg-daily
+patches:
+  - target: {kind: Cluster, name: pg}
+    patch: |
+      - op: add
+        path: /spec/plugins
+        value:
+          - name: barman-cloud.cloudnative-pg.io
+            isWALArchiver: true
+            # serverName = the folder of this cluster's backups inside the bucket. A new cluster must
+            # never archive into the folder of an old one: ../disaster-recovery moves it to a new name.
+            parameters: {barmanObjectName: r2, serverName: pg}

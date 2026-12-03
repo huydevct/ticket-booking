@@ -1,0 +1,2 @@
+# Browsers may open the WebSocket only from the site's own pages (make prod-config sets the domain).
+- {op: replace, path: /data/WS_ALLOWED_ORIGINS, value: "example.com,app.example.com"}

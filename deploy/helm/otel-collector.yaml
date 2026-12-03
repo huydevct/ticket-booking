@@ -1,0 +1,94 @@
+# OpenTelemetry Collector in production (namespace infra), chart open-telemetry/opentelemetry-collector.
+# One collector replaces the compose stack of Phase 6 (Prometheus + Tempo + Grafana) by shipping to
+# Grafana Cloud's free tier over OTLP:
+#   traces   services → OTLP/HTTP :4318 → batch → Grafana Cloud (Tempo)
+#   metrics  scrape the services' admin /metrics (pods annotated prometheus.io/scrape) → Grafana Cloud (Mimir)
+# Credentials: Secret `grafana-cloud` (SealedSecret, `make seal-secrets`): GRAFANA_CLOUD_OTLP_ENDPOINT,
+# GRAFANA_CLOUD_INSTANCE_ID, GRAFANA_CLOUD_TOKEN — from Grafana Cloud › your stack › OpenTelemetry (docs/deployment.md › I).
+mode: deployment
+fullnameOverride: otel-collector # Service otel-collector.infra.svc
+replicaCount: 1
+image:
+  repository: otel/opentelemetry-collector-contrib
+  tag: 0.166.0
+command:
+  name: otelcol-contrib
+resources:
+  requests: {cpu: 50m, memory: 128Mi}
+  limits: {memory: 256Mi}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  seccompProfile: {type: RuntimeDefault}
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: {drop: [ALL]}
+extraEnvsFrom:
+  - secretRef: {name: grafana-cloud}
+ports:
+  otlp: {enabled: false}
+  otlp-http: {enabled: true}
+  jaeger-compact: {enabled: false}
+  jaeger-thrift: {enabled: false}
+  jaeger-grpc: {enabled: false}
+  zipkin: {enabled: false}
+# Service discovery for the scrape job: list pods in the app namespace.
+clusterRole:
+  create: true
+  rules:
+    - apiGroups: [""]
+      resources: [pods]
+      verbs: [get, list, watch]
+alternateConfig:
+  extensions:
+    health_check: {endpoint: "${env:MY_POD_IP}:13133"}
+    basicauth/grafana:
+      client_auth:
+        username: ${env:GRAFANA_CLOUD_INSTANCE_ID}
+        password: ${env:GRAFANA_CLOUD_TOKEN}
+  receivers:
+    otlp:
+      protocols:
+        http: {endpoint: "${env:MY_POD_IP}:4318"}
+    prometheus:
+      config:
+        scrape_configs:
+          - job_name: ticket-booking
+            scrape_interval: 30s
+            kubernetes_sd_configs:
+              - role: pod
+                namespaces: {names: [ticket-booking]}
+            relabel_configs:
+              - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+                regex: "true"
+                action: keep
+              - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+                regex: ([^:]+)(?::\d+)?;(\d+)
+                replacement: $$1:$$2
+                target_label: __address__
+              - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+                target_label: job
+              - source_labels: [__meta_kubernetes_pod_name]
+                target_label: instance
+  processors:
+    memory_limiter: {check_interval: 1s, limit_percentage: 80, spike_limit_percentage: 20}
+    batch: {}
+    resource:
+      attributes:
+        - {key: deployment.environment.name, value: prod, action: upsert}
+  exporters:
+    otlphttp/grafana:
+      endpoint: ${env:GRAFANA_CLOUD_OTLP_ENDPOINT}
+      auth: {authenticator: basicauth/grafana}
+  service:
+    extensions: [health_check, basicauth/grafana]
+    pipelines:
+      traces:
+        receivers: [otlp]
+        processors: [memory_limiter, resource, batch]
+        exporters: [otlphttp/grafana]
+      metrics:
+        receivers: [prometheus]
+        processors: [memory_limiter, resource, batch]
+        exporters: [otlphttp/grafana]

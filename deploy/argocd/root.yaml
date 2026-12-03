@@ -1,0 +1,19 @@
+# App of apps: everything else in the cluster is an Application under deploy/argocd/apps.
+# Applied once by `make argocd-bootstrap` (kubectl), not synced by Argo CD itself — see
+# bootstrap/kustomization.yaml for why.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: root
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/huydevct/ticket-booking.git
+    targetRevision: main
+    path: deploy/argocd/apps
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}

@@ -1,0 +1,6 @@
+# CloudNativePG's barman-cloud plugin (operator side, in cnpg-system; it injects a sidecar into the
+# PostgreSQL pods that uploads base backups and WAL files). Needs cert-manager for its gRPC TLS.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - https://github.com/cloudnative-pg/plugin-barman-cloud/releases/download/v0.16.0/manifest.yaml

@@ -1,0 +1,47 @@
+# Argo CD itself, installed once by hand (`make argocd-bootstrap`, docs/deployment.md › I) and then
+# managed by Argo CD (the `argocd` Application in ../apps points back here), so upgrades are a version
+# bump in git. The `root` Application (../root.yaml) is applied by the same make target but is NOT
+# part of this kustomization: if Argo CD managed it through the `argocd` Application, root would wait
+# for `argocd` to be healthy while `argocd` waited for root — a deadlock (found in the rehearsal).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: argocd
+resources:
+  - namespace.yaml
+  - https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.4/manifests/install.yaml
+  - ingress.yaml
+patches:
+  # TLS ends at Cloudflare's edge; cloudflared → Traefik → argocd-server is plain HTTP inside the
+  # cluster, so the server must not redirect to HTTPS itself.
+  - target: {kind: ConfigMap, name: argocd-cmd-params-cm}
+    patch: |
+      - {op: add, path: /data, value: {server.insecure: "true"}}
+  - target: {kind: ConfigMap, name: argocd-cm}
+    patch: |
+      - op: add
+        path: /data
+        value:
+          url: https://argocd.example.com
+          # How often Argo CD polls git (default 180s). A merge reaches the cluster within this delay.
+          timeout.reconciliation: 120s
+          # Give Applications a health status (Argo CD does not, by default), so that sync waves in
+          # the app of apps wait until the previous wave (e.g. the operators) is actually healthy.
+          resource.customizations.health.argoproj.io_Application: |
+            hs = {}
+            hs.status = "Progressing"
+            hs.message = ""
+            if obj.status ~= nil and obj.status.health ~= nil then
+              hs.status = obj.status.health.status
+              if obj.status.health.message ~= nil then
+                hs.message = obj.status.health.message
+              end
+            end
+            return hs
+          # Ingresses never get a load-balancer address here: traffic arrives through cloudflared
+          # (an outbound tunnel), not a LoadBalancer Service. Without this, Argo CD would show every
+          # Ingress — and its Application, and the waves after it — as Progressing forever.
+          resource.customizations.health.networking.k8s.io_Ingress: |
+            hs = {}
+            hs.status = "Healthy"
+            hs.message = "no load balancer by design (Cloudflare Tunnel)"
+            return hs

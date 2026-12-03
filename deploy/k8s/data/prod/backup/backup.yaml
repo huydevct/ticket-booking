@@ -1,0 +1,43 @@
+# Backups of the `pg` cluster to Cloudflare R2 (S3 API) — docs/deployment.md › I (R2 bucket + token).
+#   continuous: every WAL segment is archived (at most archive_timeout = 5 min of data at risk)
+#   daily:      a base backup at 03:00; restoring = latest base backup + WAL replay, to any point in time
+#   retention:  14 days of base backups and the WAL needed to use them
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: r2
+spec:
+  retentionPolicy: 14d
+  configuration:
+    # R2: s3://<bucket>/<prefix>; the endpoint carries the Cloudflare account ID (`make prod-config`).
+    destinationPath: s3://ticket-booking-backups/pg
+    endpointURL: https://R2_ACCOUNT_ID.r2.cloudflarestorage.com
+    s3Credentials:
+      accessKeyId: {name: r2-backup, key: ACCESS_KEY_ID}
+      secretAccessKey: {name: r2-backup, key: SECRET_ACCESS_KEY}
+      region: {name: r2-backup, key: REGION} # "auto" for R2
+    wal:
+      compression: gzip
+      maxParallel: 2
+    data:
+      compression: gzip
+      jobs: 2
+  instanceSidecarConfiguration:
+    env:
+      # Recent AWS SDKs send checksums that R2 and other S3-compatible stores reject; only send them
+      # when the API requires it.
+      - {name: AWS_REQUEST_CHECKSUM_CALCULATION, value: when_required}
+      - {name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: pg-daily
+spec:
+  schedule: "0 0 3 * * *" # sec min hour dom month dow — 03:00 every day
+  immediate: true # also one right after creation: a fresh cluster is backed up at once
+  backupOwnerReference: self
+  cluster: {name: pg}
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io

@@ -1,0 +1,32 @@
+# Disaster recovery: `pg` is created from the R2 backups (latest base backup + archived WAL) instead
+# of an empty initdb. Enabled from ../kustomization.yaml (`components:`), runbook docs/deployment.md › I9.
+#
+# Two names, both folders inside s3://ticket-booking-backups/pg/:
+#   RESTORE FROM — the folder the lost cluster archived into (its serverName, `pg` the first time).
+#   ARCHIVE AS   — a NEW folder for the recovered cluster. CloudNativePG refuses to archive into a
+#                  folder that already holds another cluster's WAL ("Expected empty archive"), and
+#                  that history is what you restore from — never overwrite it.
+# Next disaster: RESTORE FROM = the current ARCHIVE AS, ARCHIVE AS = a new name (pg-r1 → pg-r2 …).
+# Keep this component enabled afterwards: the bootstrap section is only read when `pg` is created.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target: {kind: Cluster, name: pg}
+    patch: |
+      - op: replace
+        path: /spec/bootstrap
+        value:
+          recovery:
+            source: origin
+            # A point in time instead of the latest archived WAL (e.g. just before a bad migration):
+            # recoveryTarget: {targetTime: "2026-12-03 10:00:00+07"}
+      - op: add
+        path: /spec/externalClusters
+        value:
+          - name: origin
+            plugin:
+              name: barman-cloud.cloudnative-pg.io
+              parameters: {barmanObjectName: r2, serverName: pg} # RESTORE FROM
+      - op: replace
+        path: /spec/plugins/0/parameters/serverName
+        value: pg-r1 # ARCHIVE AS

@@ -6,7 +6,7 @@
 >
 > Cách dùng: tick `[x]` khi xong. Mỗi phase chỉ coi là xong khi đạt **"Xong khi"** và tự trả lời được **"Tự hỏi"**. Mỗi quyết định kiến trúc quan trọng ghi 1 ADR trong `docs/adr/`.
 
-**Tiến độ:** Phase 0 ☑ · 1 ☑ · 2 ☑ · 3 ☑ · 4 ☑ · 5 ☑ · 6 ☑ · 7 ☑ · 8 ◐ · 9 ☐ · 10 ☐
+**Tiến độ:** Phase 0 ☑ · 1 ☑ · 2 ☑ · 3 ☑ · 4 ☑ · 5 ☑ · 6 ☑ · 7 ☑ · 8 ◐ · 9 ◐ · 10 ☐
 
 ---
 
@@ -651,43 +651,133 @@ quyết định: [ADR-0018](adr/0018-ci-cd-supply-chain.md), các bước làm l
 
 ## Phase 9 — Hạ tầng & CD lên k3s máy nhà (~2 tuần)
 
-**Chuẩn bị máy host**
-- [ ] Tắt suspend/hibernate, cấu hình tự bật lại sau mất điện
-- [ ] `ufw`: deny incoming mặc định, chỉ cho SSH từ LAN (nếu cần)
-- [ ] Kiểm tra xung đột port 80/443/6443 với Docker/dịch vụ đang chạy
+Thiết kế: [`docs/kubernetes.md` › Production](kubernetes.md#production-k3s--argo-cd), quyết định:
+[ADR-0019](adr/0019-production-gitops-home-k3s.md), các bước làm (kể cả **mọi bước Cloudflare làm tay** và cách tắt hết):
+[`docs/deployment.md` › I](deployment.md#i-production-k3s-at-home-argo-cd-cloudflare-tunnel) và [› F](deployment.md#f-shut-everything-down-by-phase).
 
-**IaC (OpenTofu — chỉ phần Cloudflare)**
-- [ ] Cloudflare Tunnel + DNS records (`api`, `ws`, `argocd`, `grafana`…)
-- [ ] Cloudflare Access policy cho trang admin
-- [ ] R2 bucket cho backup
-- [ ] State backend trên R2
+Quy ước: **[x]** = đã có trong repo và đã chạy được trong buổi tập dượt trên kind (Argo CD + S3 thay R2, 2026-12-03); **[ ] 🖐** = đã
+sẵn script/docs, chờ bạn làm trên máy thật hoặc trong dashboard (bước runbook ghi kèm).
+
+**Chuẩn bị máy host**
+- [ ] 🖐 Tắt suspend/hibernate, tự bật lại sau mất điện — `deploy/k3s/host-setup.sh` (mask sleep targets) + BIOS/GNOME (I1)
+- [ ] 🖐 `ufw`: deny incoming mặc định, SSH chỉ từ LAN, cho phép mạng pod/service của k3s — `host-setup.sh` (I1)
+- [x] Kiểm tra xung đột port 80/443/6443 — đã khảo sát (chỉ đọc): nginx giữ 80, k3s có sẵn bật ServiceLB (sẽ tranh 80/443), API nghe
+  mọi interface; một `cloudflared.service` của việc khác. Xử lý: tắt ServiceLB, Traefik ClusterIP, ufw chặn 6443 từ ngoài; không đụng tới
+  nginx và tunnel kia
+
+**IaC (OpenTofu — chỉ phần Cloudflare)** → **đổi thành làm tay theo docs** (bạn chọn: không tự động gì trên tài khoản Cloudflare thật)
+- [ ] 🖐 Cloudflare Tunnel + DNS records `api`, `ws`, `argocd` — I3 (DNS tự tạo theo public hostname của tunnel)
+- [ ] 🖐 Cloudflare Access policy cho `argocd.` — I7.1
+- [ ] 🖐 R2 bucket `ticket-booking-backups` + token chỉ cho bucket đó — I4
+- [x] ~~State backend trên R2~~ — không cần: không có OpenTofu
 
 **Cluster**
-- [ ] Cài k3s single node; tìm hiểu cờ `--disable servicelb`, `--write-kubeconfig-mode`, `--kube-reserved`/`--system-reserved`
-- [ ] API server chỉ nghe localhost/LAN, **không** public
-- [ ] Tách namespace: `infra`, `prod` (+ `staging` nếu muốn) với ResourceQuota/LimitRange
-- [ ] Phân biệt rõ kubeconfig của k3s và kind (`kubectl config get-contexts`), tránh apply nhầm cluster
-- [ ] Bootstrap **Argo CD**, app-of-apps cho hạ tầng
-- [ ] `ApplicationSet` cho các service trong `deploy/`
-- [ ] **Sealed Secrets** (hoặc SOPS + age)
-- [ ] CloudNativePG + backup lên R2 → **thực hiện restore thử**
-- [ ] Redpanda, Valkey, OTel Collector
+- [ ] 🖐 k3s single node pin `v1.37.3+k3s1` — `deploy/k3s/config.yaml` (`disable: servicelb`, `write-kubeconfig-mode: 0600`,
+  `system-reserved` 2 CPU/6 GiB, `kube-reserved` 0.5 CPU/1 GiB, eviction, `secrets-encryption`) + `install.sh` (I2)
+- [ ] 🖐 API server không public — không port-forward trên router + ufw chặn 6443 từ ngoài máy (I1)
+- [x] Namespace + ResourceQuota/LimitRange: `infra` (`deploy/platform/namespaces`), `ticket-booking` (`overlays/prod/limits.yaml`),
+  `ticket-booking-data` (`data/prod/limits.yaml`). Không làm `staging`: một máy, quota đã tính cho prod + desktop
+- [x] Tách kubeconfig k3s/kind: context `k3s-home` (install.sh gộp vào `~/.kube/config`, giữ `kind-*`); mọi target production truyền
+  `--context k3s-home`, không dùng context hiện hành
+- [x] Bootstrap **Argo CD** v3.6.4 (`make argocd-bootstrap`), app-of-apps `deploy/argocd/root.yaml` → `deploy/argocd/apps`, Argo CD tự
+  quản lý chính nó; sync wave + health Lua cho `Application`
+- [x] `ApplicationSet` `workloads` → `data` (`deploy/k8s/data/prod`) và `services` (`deploy/k8s/overlays/prod`)
+- [x] **Sealed Secrets** 0.41.2 — `make seal-secrets` (sinh ngẫu nhiên mật khẩu/khoá, hỏi token bên ngoài), `make sealed-secrets-key-backup`;
+  tập dượt: 7 secret seal → controller giải mã → service chạy; dựng lại cluster bằng key backup → giải mã được secret cũ trong git
+- [x] CloudNativePG + backup lên R2 (plugin barman-cloud v0.16.0 + cert-manager v1.21.3; WAL liên tục + base backup 03:00, giữ 14 ngày)
+  → **restore thử**: `make pg-restore-test` PASS, 54 s, mọi bảng khớp. Trên R2 thật: 🖐 I8
+- [x] Redpanda (chart 26.3.1), Valkey, OTel Collector contrib 0.166.0 → Grafana Cloud (collector: 🖐 cần token Grafana Cloud, I5)
 
 **Expose ra internet**
-- [ ] `cloudflared` Deployment (2 replicas)
-- [ ] `api.<domain>` → Traefik → booking-svc
-- [ ] `ws.<domain>` → realtime-svc
-- [ ] `argocd.<domain>` → chặn bằng Cloudflare Access
-- [ ] Cloudflare WAF + rate limit rule
-- [ ] (Tuỳ chọn) Frontend trên Cloudflare Pages
-- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
+- [x] `cloudflared` Deployment 2 replica + PDB, namespace `infra`, token từ SealedSecret — 🖐 tạo tunnel I3, chưa chạy thật
+- [x] `api.<domain>` → Traefik → booking-api; `ws.<domain>` → realtime (`overlays/prod/ingress.yaml`; `make prod-config DOMAIN=…`)
+- [ ] 🖐 `argocd.<domain>` → Cloudflare Access (Ingress đã có trong `deploy/argocd/bootstrap`; policy làm tay I7.1)
+- [ ] 🖐 WAF custom rule (chỉ path của API) + rate limit `/v1/auth/` — I7.3–4
+- [ ] (Tuỳ chọn) Frontend trên Cloudflare Pages — chưa có frontend; origin `app.<domain>` đã nằm trong `WS_ALLOWED_ORIGINS`
+- [x] Cập nhật documentation: runbook phần I (production) + phần F viết lại (**tắt hết hạ tầng theo từng phase**, kể cả GitHub,
+  Cloudflare, Grafana Cloud, host), `kubernetes.md` › Production, ADR-0019
 
 **Xong khi:** merge PR → vài phút sau prod tự cập nhật, không thao tác tay; đã restore DB thành công 1 lần.
+- Tập dượt: commit kiểu job promote → pod mới sau **3 phút 32 giây**, không thao tác tay ✅; restore DB thành công (restore test + dựng lại
+  toàn bộ) ✅.
+- Trên production thật: chờ bạn làm I1–I8 — đánh dấu Phase 9 ☑ khi `make prod-status` xanh và `make pg-restore-test` PASS với R2.
 
 **Tự hỏi:**
-- Nếu ổ cứng máy nhà hỏng, dựng lại toàn bộ hệ thống từ Git + R2 mất bao lâu? (đo thật)
-- Secret nằm ở đâu, ai giải mã được? Mất private key của Sealed Secrets thì sao?
-- Vì sao Tunnel an toàn hơn port-forward trên router?
+- **Nếu ổ cứng máy nhà hỏng, dựng lại toàn bộ hệ thống từ Git + R2 mất bao lâu? (đo thật)**
+
+  > Đo trên kind (2026-12-03), mô phỏng đúng thứ tự runbook I9:
+  >
+  > - Xoá hẳn cluster. Kho S3 nằm **ngoài** cluster như R2.
+  > - Bật component `disaster-recovery` trong git, tạo cluster mới, khôi phục key Sealed Secrets từ file backup, `make argocd-bootstrap`.
+  >
+  > | Mốc | Thời điểm |
+  > |---|---|
+  > | cluster tạo xong | 11 s |
+  > | image nạp xong | 36 s |
+  > | Argo CD chạy | 1 phút 59 s |
+  > | **mọi Application Synced/Healthy** | **7 phút 51 s** |
+  >
+  > Postgres được khôi phục từ base backup + WAL, **kể cả một dòng ghi sau base backup cuối**. 2000 ghế, 2 venue đều khớp.
+  >
+  > Trên máy thật còn phải cộng:
+  > - cài lại OS: ~30 phút;
+  > - `host-setup.sh` + `install.sh`: ~10 phút;
+  > - kéo image từ GHCR thay cho `kind load`: vài phút.
+  >
+  > Tổng cộng **khoảng 1 giờ**, phần lớn là cài OS. Phần cluster gần như không cần nghĩ, vì mọi thứ nằm trong git.
+  >
+  > Hai thứ quyết định con số này:
+  > - **File key Sealed Secrets**: thiếu nó, phải seal lại mọi secret và tạo lại token.
+  > - **Bản ghi bước I9 trong runbook**: lúc hoảng loạn không phải tự nghĩ ra thứ tự.
+  >
+  > Dữ liệu mất tối đa ~5 phút: WAL chưa kịp archive (`archive_timeout`).
+
+- **Secret nằm ở đâu, ai giải mã được? Mất private key của Sealed Secrets thì sao?**
+
+  > | Nơi | Dạng | Ai đọc được |
+  > |---|---|---|
+  > | git (`*/secrets/*.yaml`) | SealedSecret: mã hoá bằng public key của cluster, gắn với tên + namespace | chỉ controller có private key |
+  > | etcd/SQLite của k3s | Secret thường, **mã hoá lúc lưu** (`secrets-encryption`, khoá trên đĩa máy) | API server; ai có quyền `get secrets` |
+  > | trong pod | biến môi trường | process trong container (và ai `exec` được vào pod) |
+  > | password manager của bạn | token Cloudflare/R2/Grafana gốc + file private key backup | bạn |
+  >
+  > Vì vậy repo public vẫn an toàn: thứ duy nhất giải mã được file trong git là private key. Key đó nằm trong cluster và trong bản
+  > backup offline của bạn. Mật khẩu DB và khoá JWT được sinh ngẫu nhiên lúc seal, không ai nhìn thấy, kể cả bạn.
+  >
+  > Mất private key (và không có backup):
+  > - Mọi SealedSecret trong git thành rác.
+  > - Cluster mới sinh key mới, nên các secret không giải mã được. Pod đứng ở `CreateContainerConfigError`.
+  >
+  > Cách cứu: `make seal-secrets` lại từ đầu.
+  > - Token bên ngoài: lấy lại từ password manager, hoặc tạo mới trong dashboard.
+  > - Mật khẩu DB mới: CNPG đặt lại cho role (managed role), nên service vẫn đăng nhập được vào DB khôi phục từ R2.
+  > - Khoá JWT mới: mọi người phải đăng nhập lại.
+  >
+  > Tức là **không mất dữ liệu**, chỉ mất thời gian. Ngược lại, lộ private key nghĩa là mọi secret từng nằm trong lịch sử git đều đọc
+  > được. Khi đó phải xoay **toàn bộ** token và mật khẩu, không chỉ đổi key. Do đó:
+  > - backup key **offline**, không bao giờ để trong git hay cloud drive dạng rõ;
+  > - làm lại hằng tháng, vì controller thêm key mới mỗi 30 ngày.
+
+- **Vì sao Tunnel an toàn hơn port-forward trên router?**
+
+  > Port-forward mở **inbound** 80/443 từ internet thẳng vào máy nhà:
+  > - IP nhà lộ trong DNS.
+  > - Mọi máy quét trên internet chạm được tới Traefik/nginx và kernel của máy.
+  > - Một lỗi trong bất kỳ thứ gì đang nghe port đó là đường vào mạng LAN.
+  > - DDoS đánh thẳng vào đường truyền nhà.
+  > - IP động thì phải tự lo DDNS; chứng chỉ TLS cũng phải tự gia hạn.
+  >
+  > Với Tunnel, `cloudflared` **gọi ra** Cloudflare (outbound 7844), router không mở gì, ufw deny incoming vẫn giữ nguyên:
+  > - Không ai biết IP nhà.
+  > - Mọi request phải đi qua edge của Cloudflare trước: TLS, WAF, rate limit, chống DDoS, và **Access** (đăng nhập trước khi request
+  >   chạm tới Argo CD).
+  > - Chỉ những hostname đã khai báo trong tunnel mới tới được cluster.
+  > - Ngắt bằng một nút: xoá public hostname hoặc tunnel.
+  >
+  > Cái giá:
+  > - Tin Cloudflare: họ thấy plaintext vì TLS kết thúc ở edge.
+  > - Phụ thuộc vào dịch vụ của họ.
+  > - Token tunnel là bí mật quan trọng: ai có nó thì chạy được connector thay bạn. Vì vậy nó được seal, và xoay bằng *Refresh token*.
 
 ---
 

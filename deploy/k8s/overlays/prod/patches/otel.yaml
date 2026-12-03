@@ -1,0 +1,2 @@
+# Traces to the OTel Collector (namespace infra), which forwards them to Grafana Cloud.
+- {op: add, path: /data/OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel-collector.infra.svc.cluster.local:4318"}

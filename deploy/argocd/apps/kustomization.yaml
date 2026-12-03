@@ -1,0 +1,16 @@
+# Everything Argo CD runs, as Applications (synced by `root`, deploy/argocd/bootstrap/root.yaml).
+# Sync waves order the platform: namespaces → controllers/operators → their plugins → workloads.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - argocd.yaml
+  - namespaces.yaml
+  - sealed-secrets.yaml
+  - cert-manager.yaml
+  - cnpg.yaml
+  - barman-cloud.yaml
+  - traefik-config.yaml
+  - cloudflared.yaml
+  - otel-collector.yaml
+  - redpanda.yaml
+  - workloads.yaml

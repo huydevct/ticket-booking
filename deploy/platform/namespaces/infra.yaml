@@ -1,0 +1,33 @@
+# Platform components that are not part of the system itself: cloudflared, the OTel Collector.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: infra
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+# Defaults for any container that declares no resources (third-party charts sometimes don't), so
+# one forgotten value cannot starve the node.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: defaults
+  namespace: infra
+spec:
+  limits:
+    - type: Container
+      defaultRequest: {cpu: 50m, memory: 64Mi}
+      default: {memory: 256Mi}
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: infra
+  namespace: infra
+spec:
+  hard:
+    requests.cpu: "1"
+    requests.memory: 1Gi
+    limits.memory: 2Gi
+    pods: "10"

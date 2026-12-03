@@ -1,0 +1,6 @@
+# Namespaces shared by several Applications. The app and data namespaces come with their own
+# kustomizations (deploy/k8s/base, deploy/k8s/data/base).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - infra.yaml

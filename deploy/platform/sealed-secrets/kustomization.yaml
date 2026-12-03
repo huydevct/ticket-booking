@@ -1,0 +1,6 @@
+# Sealed Secrets controller (kube-system, name sealed-secrets-controller — kubeseal's defaults).
+# Its key pair decrypts every SealedSecret in git: back it up (docs/deployment.md › I).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - https://github.com/bitnami-labs/sealed-secrets/releases/download/v0.41.2/controller.yaml

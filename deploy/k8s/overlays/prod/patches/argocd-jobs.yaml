@@ -1,0 +1,10 @@
+# Order inside one Argo CD sync: Secrets (wave -1, in secrets/) → migrations (wave 1) → Deployments
+# (wave 2) → HPAs (wave 3). The migration Jobs are Sync hooks: Argo CD deletes and recreates them on
+# every sync (a Job's pod template is immutable), and the Deployments only roll after they succeeded.
+# Readiness is gated on the schema version as well (docs/kubernetes.md › Probes): belt and braces.
+- op: add
+  path: /metadata/annotations
+  value:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "1"

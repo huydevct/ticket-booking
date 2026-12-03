@@ -1,0 +1,24 @@
+# The namespace's ceiling: HPA maximums (booking-api 6 × 256Mi, realtime 6 × 512Mi), the other
+# Deployments, the migration Jobs and one surge pod each still fit; a runaway scale-up or a manifest
+# mistake does not take the whole node.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: ticket-booking
+spec:
+  hard:
+    requests.cpu: "3"
+    requests.memory: 6Gi
+    limits.memory: 8Gi
+    pods: "30"
+---
+# With a quota on memory limits every container must declare one; this fills it in if forgotten.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: defaults
+spec:
+  limits:
+    - type: Container
+      defaultRequest: {cpu: 50m, memory: 64Mi}
+      default: {memory: 256Mi}

@@ -1,0 +1,21 @@
+# Data services in production (Argo CD Application `data`, deploy/argocd/apps/workloads.yaml):
+# the shared base + backups of PostgreSQL to Cloudflare R2 (backup/) + production sizes + Secrets.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ticket-booking-data
+resources:
+  - ../base
+  - limits.yaml
+  - secrets # SealedSecrets: booking-db, payment-db, r2-backup (make seal-secrets)
+patches:
+  - target: {kind: Cluster, name: pg}
+    patch: |
+      # 1 instance: the home server is a single node, standbys on the same disk add nothing.
+      - {op: replace, path: /spec/storage/size, value: 10Gi}
+      - {op: replace, path: /spec/resources, value: {requests: {cpu: 250m, memory: 512Mi}, limits: {memory: 1Gi}}}
+# Components run in order, before the patches above.
+components:
+  - backup # WAL archiving + daily base backups to R2
+  # Disaster recovery (docs/deployment.md › I9): after losing the cluster, create `pg` from the R2
+  # backups instead of an empty database — uncomment, set the two names in that file, commit, push.
+  # - disaster-recovery

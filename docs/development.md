@@ -35,7 +35,7 @@ ticket-booking/
 ├── .github/                    # workflows (ci.yml, release.yml), scripts (change detection), setup (ruleset, github-setup.sh), dependabot
 ├── Dockerfile, .dockerignore   # one image per service (all its commands), distroless nonroot
 ├── Tiltfile                    # local Kubernetes dev loop (make tilt-up)
-├── deploy/                     # kind cluster + Calico, Helm values, Kustomize base/overlays/data, scripts (docs/kubernetes.md)
+├── deploy/                     # kind + Calico, k3s (prod host), Argo CD apps, platform, Helm values, Kustomize base/overlays/data, scripts (docs/kubernetes.md)
 ├── docs/                       # documentation + ADRs
 ├── loadtest/                   # k6 seat contention test (seed, script, verification)
 │   ├── sagachaos/              # module: chaos test of the checkout saga (make chaos-saga) + checkout latency (make checkout-latency)
@@ -84,13 +84,17 @@ Run `make` (or `make help`) for the full list.
 | | `proto-check`, `proto-breaking against=<ref>` | buf lint + generated code up to date / breaking changes vs a git ref |
 | | `lint-docker`, `lint-k8s`, `lint-actions` | hadolint / kustomize + kubeconform on every kustomization / actionlint |
 | | `images`, `scan` | Build the images (`IMAGES=`, `IMAGE_TAG=`) / Trivy them |
-| Kubernetes | `k8s-tools` | Install kind, kubectl, tilt, helm (pinned) into `./bin` |
+| Kubernetes | `k8s-tools` | Install kind, kubectl, tilt, helm, kubeseal (pinned) into `./bin` |
 | | `k8s-up` / `k8s-down` | Create (with Calico) / delete the kind cluster |
 | | `tilt-up` / `tilt-down` | Cluster + Tilt (UI :10350) / remove what Tilt deployed |
 | | `k8s-deploy` | Everything without Tilt: add-ons, data services, images, migrations, services |
 | | `k8s-addons`, `k8s-images`, `k8s-validate` | Helm add-ons / build + `kind load` the images / server-side dry run of every kustomization |
 | | `k8s-seed [SEATS=n]`, `k8s-psql [SERVICE=]` | Demo event in the cluster (empties booking tables) / psql into the cluster database |
 | | `k8s-netpol-check`, `k8s-rollout-test [ARGS=…]` | NetworkPolicy allow/deny matrix / dropped requests during a rolling update |
+| Production (context `k3s-home`, [deployment.md › I](deployment.md#i-production-k3s-at-home-argo-cd-cloudflare-tunnel)) | `prod-config DOMAIN= R2_ACCOUNT_ID=` | Put the domain and Cloudflare account ID into the prod manifests (once) |
+| | `argocd-bootstrap`, `argocd-password`, `argocd-ui` | Install Argo CD + the root app (once) / initial admin password / UI on :8080 by port-forward |
+| | `seal-secrets [NAMES=…]`, `sealed-secrets-key-backup` | Create/rotate SealedSecrets / export the controller's private key for offline storage |
+| | `prod-status`, `pg-backup-now`, `pg-restore-test` | Applications, pods, backups / base backup now / restore into a throw-away cluster and compare |
 | Cleanup | `clean` | Remove `coverage/`, `dist/` |
 
 `build`, `tidy`, `fmt`, `lint`, `test`, `test-unit` and `cover` loop over **every module** in `go.work`.
@@ -207,8 +211,11 @@ dependencies.
 
 On Kubernetes: add the service to `IMAGES` in the Makefile and to the loop in the `Tiltfile`, a directory under `deploy/k8s/base/`
 (Deployment, Service, `<name>.env`, `migrate.yaml` if it has a database), its NetworkPolicy rules, a role + `Database` in
-`deploy/k8s/data/local/postgres.yaml`, and its Secrets in `overlays/local`. A database migration Job runs `/app/migrate` —
-copy `services/booking/cmd/migrate` and wire `migrate.SchemaCheck` into its readiness.
+`deploy/k8s/data/base/postgres.yaml`, and its Secrets in `overlays/local`. A database migration Job runs `/app/migrate` —
+copy `services/booking/cmd/migrate` and wire `migrate.SchemaCheck` into its readiness. Production: the `services` Application picks
+up the new base directory by itself; add its image to the `images` block of `overlays/prod` (name `ticket-booking/<name>`, tag
+`unreleased` until the first release), a unit for its Secrets in `deploy/scripts/seal-secrets.sh`, and an Ingress rule only if it is
+public.
 
 ## Code style
 

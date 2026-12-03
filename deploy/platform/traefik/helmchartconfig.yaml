@@ -1,0 +1,18 @@
+# k3s installs Traefik from a bundled Helm chart; HelmChartConfig overrides its values.
+# Nothing reaches Traefik from outside the cluster: cloudflared (in-cluster) is the only client, so
+# the Service is ClusterIP — no host ports 80/443 (nginx already uses 80 on this machine), and k3s's
+# ServiceLB is disabled anyway (deploy/k3s/config.yaml).
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    service:
+      type: ClusterIP
+    ports:
+      websecure:
+        expose: {default: false} # TLS ends at Cloudflare; only plain HTTP inside the cluster
+    logs:
+      access: {enabled: true}

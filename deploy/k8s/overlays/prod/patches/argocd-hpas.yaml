@@ -1,0 +1,3 @@
+# An HPA whose Deployment does not exist yet is Degraded, which fails the sync before wave 2 ever
+# runs (found in the rehearsal): create the HPAs after their Deployments.
+- {op: add, path: /metadata/annotations, value: {argocd.argoproj.io/sync-wave: "3"}}

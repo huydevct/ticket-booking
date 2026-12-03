@@ -1,7 +1,9 @@
 # Kubernetes
 
 How the system runs on Kubernetes and why it is set up this way. Step-by-step commands to bring it up, check it and tear it
-down are in [deployment.md](deployment.md). Decisions: [ADR-0017](adr/0017-kubernetes-local-platform.md).
+down are in [deployment.md](deployment.md). Decisions: [ADR-0017](adr/0017-kubernetes-local-platform.md) (local),
+[ADR-0019](adr/0019-production-gitops-home-k3s.md) (production). The diagram shows the local cluster; production:
+[Production](#production-k3s--argo-cd).
 
 ```
  host ─── 127.0.0.1:30080 ──┐  127.0.0.1:30085 ──┐         kind cluster "ticket-booking" (1 control plane + 2 workers, Calico)
@@ -28,7 +30,15 @@ Tiltfile                          `make tilt-up`: add-ons, data services, images
 deploy/
 ├── kind/cluster.yaml             nodes, node image (pinned), port mappings, CNI disabled (Calico instead)
 ├── kind/calico/                  Calico manifest (pinned) + pod CIDR patch
-├── helm/                         values: cnpg.yaml (operator), redpanda.yaml, metrics-server.yaml
+├── helm/                         values: cnpg.yaml (operator), redpanda.yaml, metrics-server.yaml, otel-collector.yaml (prod)
+├── k3s/                          production host: config.yaml (→ /etc/rancher/k3s), install.sh, host-setup.sh (run with sudo)
+├── argocd/
+│   ├── bootstrap/                Argo CD (pinned upstream install + settings + argocd.<domain> Ingress) — applied once by hand
+│   ├── root.yaml                 the app of apps → apps/
+│   └── apps/                     one Application per component, sync waves; workloads.yaml = ApplicationSet (data, services)
+├── platform/                     cluster components synced by Argo CD: namespaces (infra), sealed-secrets, barman-cloud,
+│                                 traefik (HelmChartConfig: ClusterIP), cloudflared (Deployment ×2 + SealedSecrets)
+├── scripts/                      seal-secrets.sh, pg-restore-test.sh, netpol-check.sh
 └── k8s/
     ├── base/                     the application, environment-neutral (no secrets, no node ports)
     │   ├── namespace.yaml        Pod Security Admission: enforce restricted
@@ -37,12 +47,18 @@ deploy/
     │   ├── payment/              api.yaml (+ headless Service), worker.yaml, migrate.yaml, mockbank.yaml, payment.env
     │   └── realtime/             realtime.yaml (Deployment, Service, HPA, PDB), realtime.env
     ├── overlays/local/           base + dev Secrets, NodePorts, image tag, LOG_LEVEL=debug
-    ├── overlays/prod/            image references (tag + digest) written by the release pipeline; completed in Phase 9
-    └── data/local/               namespace, CloudNativePG Cluster + Database, Valkey, NetworkPolicies
+    ├── overlays/prod/            base + Ingress (api./ws.) + quota/limits + OTel policies + secrets/ (SealedSecrets) + patches/;
+    │                             image references (tag + digest) written by the release pipeline
+    ├── data/base/                namespace, CloudNativePG Cluster + Database, Valkey, NetworkPolicies (shared)
+    ├── data/local/               base + dev Secrets
+    └── data/prod/                base + sizes + secrets/ + backup/ (R2, component) + disaster-recovery/ (component, off) +
+                                  restore-test/ (applied by `make pg-restore-test`, not by Argo CD)
 ```
 
 Kustomize (built into `kubectl`): the **base** describes what every environment shares; an **overlay** adds what only one environment
-has. `kubectl kustomize deploy/k8s/overlays/local` prints the final YAML. `overlays/prod` holds the image references the release pipeline writes ([ci-cd.md](ci-cd.md)); Phase 9 completes it.
+has. `kubectl kustomize deploy/k8s/overlays/local` prints the final YAML. `overlays/prod/kustomization.yaml` is rewritten by the release
+pipeline (`kustomize edit set image`, [ci-cd.md](ci-cd.md)), which reformats the file: its patches live in `patches/*.yaml`, where
+their comments survive.
 
 `*.env` files become ConfigMaps through `configMapGenerator`. The generated name carries a hash of the content
 (`booking-config-7f9c…`), so changing a value changes the pod template and **rolls the pods** — a plain ConfigMap would be ignored by
@@ -168,7 +184,7 @@ idempotent requests on another upstream).
   (third-party charts) enforces `baseline` and warns on `restricted`.
 - `automountServiceAccountToken: false`: the apps never call the Kubernetes API, so no token is mounted for an attacker to use.
 - Read-only root filesystem everywhere (Valkey gets an `emptyDir` for `/data`).
-- **NetworkPolicy** (`network-policies.yaml`, `data/local/network-policies.yaml`): default deny ingress and egress, then one rule per
+- **NetworkPolicy** (`network-policies.yaml`, `data/base/network-policies.yaml`): default deny ingress and egress, then one rule per
   connection. Verified with probe pods carrying each workload's label:
 
 | From | To | Result |
@@ -215,9 +231,71 @@ to all workloads healthy (add-ons included), ~1 min for later runs.
 
 - Occasional 2 s timeouts during rollouts (see above), root cause open.
 - One PostgreSQL instance and one Redpanda broker locally: no failover is exercised.
-- No Ingress: NodePorts through kind's port mappings. Phase 9 adds the ingress / Cloudflare Tunnel.
-- The observability stack (Phase 6) runs in compose, not in the cluster; pods carry `prometheus.io/*` annotations for a future in-cluster
-  Prometheus, and set no `OTEL_EXPORTER_OTLP_ENDPOINT`.
+- Locally: no Ingress (NodePorts through kind's port mappings), and the observability stack (Phase 6) runs in compose — local pods set
+  no `OTEL_EXPORTER_OTLP_ENDPOINT`. Production has both (below).
+- Production is one node: a hardware failure is downtime until the rebuild (I9 of the runbook, ~1 h). No standby PostgreSQL, one Redpanda
+  broker. The home internet line is a single point of failure too.
 - argon2id memory per login is not bounded (see Workloads).
 - Images are built for `linux/amd64` only by default; `docker buildx build --platform linux/arm64` works (cross-compiled) but no
   multi-arch manifest is pushed (release builds `linux/amd64` only).
+
+## Production (k3s + Argo CD)
+
+One machine at home runs k3s (single node). The runbook is [deployment.md › I](deployment.md#i-production-k3s-at-home-argo-cd-cloudflare-tunnel);
+why: [ADR-0019](adr/0019-production-gitops-home-k3s.md).
+
+```
+ Cloudflare: DNS · TLS · WAF · rate limit · Access(argocd.)  ◀── outbound tunnel ──┐            GitHub (main) ◀── poll 2 min ──┐
+                                                                                  │                                             │
+ ┌─ k3s "home" ───────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────┼──┐
+ │ infra: cloudflared ×2 (PDB) ──▶ kube-system: traefik (ClusterIP, no host port) ─▶ Ingress api./ws./argocd.     argocd: Argo CD ┘ │
+ │ infra: otel-collector ──OTLP──▶ Grafana Cloud                                                                                    │
+ │ ticket-booking: same workloads as locally (+ ResourceQuota, LimitRange)                                                          │
+ │ ticket-booking-data: pg (WAL + daily base backup ──▶ R2), redpanda, valkey                                                       │
+ │ kube-system: sealed-secrets, metrics-server (k3s)   cert-manager · cnpg-system (operator + barman-cloud plugin)                  │
+ └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+**GitOps.** After `make argocd-bootstrap`, the cluster's state is whatever `main` says. `root` (app of apps) creates one Application per
+component (`deploy/argocd/apps`); an ApplicationSet creates `data` and `services`. Everything has `automated: {prune, selfHeal}`: a
+manual `kubectl edit` is reverted within minutes, a file deleted from git is deleted from the cluster. Argo CD manages its own
+installation (`argocd` Application → `deploy/argocd/bootstrap`); `root` itself is outside that kustomization, otherwise each would wait
+for the other to become healthy.
+
+**Ordering** is by sync waves; an Application's health includes its resources (a Lua health check in `argocd-cm`, which Argo CD ≥ 1.8
+no longer ships), so a wave starts only when the previous one is healthy: Argo CD → namespaces → sealed-secrets + cert-manager → CNPG
+operator → backup plugin → everything else. Inside `services`: SealedSecrets (-1) → migration Jobs as `Sync` hooks (1) → Deployments (2)
+→ HPAs (3). An HPA created before its Deployment is *Degraded* and would fail the sync.
+
+**Secrets.** `kubeseal` encrypts each Secret with the cluster's public key into a SealedSecret committed to git; only the controller
+in the cluster has the private key. The private key is exported once and kept offline (`make sealed-secrets-key-backup`): with it the
+cluster can be rebuilt from git; without it every secret must be recreated. Secrets are also encrypted at rest in k3s's datastore
+(`secrets-encryption`).
+
+**Exposure.** No inbound port anywhere: cloudflared (2 replicas, PDB) dials out to Cloudflare and forwards to Traefik. k3s's ServiceLB is
+off and Traefik's Service is ClusterIP (nginx keeps port 80 on the host). The Kubernetes API listens on 6443 but ufw denies it from
+outside the machine. `argocd.<domain>` is behind Cloudflare Access (e-mail one-time PIN) *and* Argo CD's own login. TLS ends at
+Cloudflare; Argo CD runs with `server.insecure` (plain HTTP inside the cluster), which is why it must never get a host port.
+
+**Backups.** CloudNativePG's barman-cloud plugin (the in-tree `barmanObjectStore` is deprecated) streams each WAL segment to R2 and takes
+a daily base backup (retention 14 days). Recovery point ≤ 5 min (`archive_timeout`). `make pg-restore-test` restores into a throw-away
+cluster and compares every table. A disaster recovery creates `pg` from R2 (component `disaster-recovery`), archiving into a **new**
+folder so the history it came from stays intact.
+
+**Measured** (rehearsal on kind, 2026-12-03, images preloaded): empty cluster → every Application healthy with the database restored
+from the object store, including a row written after the last base backup: **7 min 51 s**. Restore test: **54 s**. Commit to the
+prod overlay → new pods: **3 min 32 s** (Argo CD polls every 2 min).
+
+| Component | Version | Installed by |
+|---|---|---|
+| k3s | v1.37.3+k3s1 | `deploy/k3s/install.sh` |
+| Argo CD | v3.6.4 | `make argocd-bootstrap`, then itself |
+| Sealed Secrets | 0.41.2 (kubeseal 0.41.2) | Argo CD |
+| cert-manager | v1.21.3 | Argo CD (chart) |
+| CloudNativePG | chart 0.29.2 (operator 1.30), barman-cloud plugin v0.16.0 | Argo CD |
+| Redpanda | chart 26.3.1 | Argo CD (chart) |
+| cloudflared | 2026.11.2 | Argo CD |
+| OTel Collector (contrib) | 0.166.0 (chart 0.184.1) | Argo CD (chart) |
+
+Resource budget: `ticket-booking` quota 3 CPU / 6 GiB requested, 8 GiB limits, 30 pods; `infra` 1 CPU / 1 GiB, 2 GiB, 10 pods;
+the kubelet reserves 2.5 CPU / 7 GiB for the desktop and system.

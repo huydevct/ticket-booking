@@ -1,0 +1,24 @@
+# Public hostnames → Services, through k3s's Traefik. Requests arrive from cloudflared (the tunnel's
+# public hostnames all point at Traefik), so TLS has already ended at Cloudflare's edge.
+# `make prod-config DOMAIN=…` replaces example.com.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: public
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: api.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: {name: booking-api, port: {number: 8000}}
+    - host: ws.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: {name: realtime, port: {number: 8085}}

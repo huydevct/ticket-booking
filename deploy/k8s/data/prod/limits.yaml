@@ -1,0 +1,11 @@
+# Default requests/limits for containers that declare none (the Redpanda chart's init containers,
+# the backup sidecar) so that nothing in this namespace runs unbounded.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: defaults
+spec:
+  limits:
+    - type: Container
+      defaultRequest: {cpu: 50m, memory: 64Mi}
+      default: {memory: 512Mi}

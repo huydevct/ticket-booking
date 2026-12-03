@@ -1,0 +1,26 @@
+# CloudNativePG operator — same chart and values as the local cluster (make k8s-addons).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cnpg
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  project: default
+  sources:
+    - repoURL: https://cloudnative-pg.github.io/charts
+      chart: cloudnative-pg
+      targetRevision: 0.29.2
+      helm:
+        valueFiles: [$values/deploy/helm/cnpg.yaml]
+    - repoURL: https://github.com/huydevct/ticket-booking.git
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: cnpg-system
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    syncOptions: [ServerSideApply=true, CreateNamespace=true]
+    retry: {limit: 10, backoff: {duration: 10s, factor: 2, maxDuration: 5m}}

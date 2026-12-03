@@ -1,0 +1,16 @@
+# argocd.<domain> → argocd-server. Reached only through the Cloudflare Tunnel, and Cloudflare Access
+# asks for a login before any request gets here (docs/deployment.md › I, Cloudflare steps).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: argocd-server
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: argocd.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: {name: argocd-server, port: {number: 80}}

@@ -1,0 +1,27 @@
+# Redpanda (Kafka API), same chart and values as locally. Its namespace is created by the
+# data Application (workloads.yaml): until then this one retries.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: redpanda
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  project: default
+  sources:
+    - repoURL: https://charts.redpanda.com
+      chart: redpanda
+      targetRevision: 26.3.1
+      helm:
+        valueFiles: [$values/deploy/helm/redpanda.yaml]
+    - repoURL: https://github.com/huydevct/ticket-booking.git
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: ticket-booking-data
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    syncOptions: [ServerSideApply=true]
+    retry: {limit: 10, backoff: {duration: 10s, factor: 2, maxDuration: 5m}}

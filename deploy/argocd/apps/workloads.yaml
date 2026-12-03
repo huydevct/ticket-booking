@@ -1,0 +1,39 @@
+# The system itself: one Application per entry, rendered from a kustomization in git. New
+# environments (e.g. staging) are one more element and one more overlay.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: workloads
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - list:
+        elements:
+          - {name: data, path: deploy/k8s/data/prod, namespace: ticket-booking-data}
+          - {name: services, path: deploy/k8s/overlays/prod, namespace: ticket-booking}
+  template:
+    metadata:
+      name: '{{.name}}'
+      namespace: argocd
+    spec:
+      project: default
+      source:
+        repoURL: https://github.com/huydevct/ticket-booking.git
+        targetRevision: main
+        path: '{{.path}}'
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: '{{.namespace}}'
+      syncPolicy:
+        automated: {prune: true, selfHeal: true}
+        syncOptions: [ServerSideApply=true]
+        retry: {limit: 10, backoff: {duration: 10s, factor: 2, maxDuration: 5m}}
+      ignoreDifferences:
+        # Scaled by their HorizontalPodAutoscaler, not by git.
+        - group: apps
+          kind: Deployment
+          jsonPointers: [/spec/replicas]

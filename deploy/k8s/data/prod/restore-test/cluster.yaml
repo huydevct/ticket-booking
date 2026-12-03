@@ -1,0 +1,30 @@
+# Restore test — NOT synced by Argo CD (not in any kustomization). Applied by hand
+# (`make pg-restore-test`, docs/deployment.md › I8): a second cluster bootstrapped from the R2 backups of `pg`,
+# replaying WAL up to the latest archived segment. Compare its data with `pg`, then delete it.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: pg-restore
+  namespace: ticket-booking-data
+spec:
+  instances: 1
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7-minimal-trixie # must match the backed-up major version
+  storage:
+    size: 10Gi
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {memory: 1Gi}
+  bootstrap:
+    recovery:
+      source: origin
+      # Point in time instead of "latest": uncomment.
+      # recoveryTarget: {targetTime: "2026-12-03 10:00:00+07"}
+  externalClusters:
+    - name: origin
+      plugin:
+        name: barman-cloud.cloudnative-pg.io
+        parameters:
+          barmanObjectName: r2
+          # The folder `pg` archives into (its plugin serverName); pg-restore-test.sh replaces it
+          # with the live value, which changes after a disaster recovery (../disaster-recovery).
+          serverName: pg

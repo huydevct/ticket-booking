@@ -26,9 +26,10 @@ SQLC_VERSION          := v1.31.1
 BUF_VERSION           := v1.75.0
 PROTOC_GEN_GO_VERSION := v1.36.12
 PROTOC_GEN_GO_GRPC_VERSION := v1.6.2
-# Kubernetes (Phase 7). kubectl must stay within one minor version of the cluster (KIND_NODE_IMAGE).
+# Kubernetes (Phase 7). kubectl must stay within one minor version of every cluster it talks to:
+# 1.36 covers kind (1.35, deploy/kind/cluster.yaml) and k3s at home (1.37, deploy/k3s/install.sh).
 KIND_VERSION          := v0.33.0
-KUBECTL_VERSION       := v1.35.8
+KUBECTL_VERSION       := v1.36.7
 TILT_VERSION          := 0.37.9
 HELM_VERSION          := v3.22.1
 # CI (Phase 8): the same versions run locally (`make ci`) and in GitHub Actions.
@@ -38,6 +39,8 @@ HADOLINT_VERSION      := v2.15.1
 KUBECONFORM_VERSION   := v0.8.0
 KUSTOMIZE_VERSION     := v5.8.3
 TRIVY_VERSION         := 0.77.0
+# Production (Phase 9)
+KUBESEAL_VERSION      := 0.41.2
 
 # Tools are installed per-project into ./bin so every machine/CI uses the same versions.
 BIN_DIR := $(CURDIR)/bin
@@ -116,7 +119,8 @@ $(BIN_DIR)/.helm-$(HELM_VERSION):
 	curl -sSfL https://get.helm.sh/helm-$(HELM_VERSION)-linux-amd64.tar.gz | tar -xz -C $(BIN_DIR) --strip-components=1 linux-amd64/helm
 	@touch $@
 
-K8S_TOOLS := $(BIN_DIR)/.kind-$(KIND_VERSION) $(BIN_DIR)/.kubectl-$(KUBECTL_VERSION) $(BIN_DIR)/.tilt-$(TILT_VERSION) $(BIN_DIR)/.helm-$(HELM_VERSION)
+K8S_TOOLS := $(BIN_DIR)/.kind-$(KIND_VERSION) $(BIN_DIR)/.kubectl-$(KUBECTL_VERSION) $(BIN_DIR)/.tilt-$(TILT_VERSION) $(BIN_DIR)/.helm-$(HELM_VERSION) \
+	$(BIN_DIR)/.kubeseal-$(KUBESEAL_VERSION)
 
 $(BIN_DIR)/.govulncheck-$(GOVULNCHECK_VERSION):
 	@mkdir -p $(BIN_DIR) && rm -f $(BIN_DIR)/.govulncheck-*
@@ -148,6 +152,11 @@ $(BIN_DIR)/.trivy-$(TRIVY_VERSION):
 	curl -sSfL https://github.com/aquasecurity/trivy/releases/download/v$(TRIVY_VERSION)/trivy_$(TRIVY_VERSION)_Linux-64bit.tar.gz | tar -xz -C $(BIN_DIR) trivy
 	@touch $@
 
+$(BIN_DIR)/.kubeseal-$(KUBESEAL_VERSION):
+	@mkdir -p $(BIN_DIR) && rm -f $(BIN_DIR)/.kubeseal-*
+	curl -sSfL https://github.com/bitnami-labs/sealed-secrets/releases/download/v$(KUBESEAL_VERSION)/kubeseal-$(KUBESEAL_VERSION)-linux-amd64.tar.gz | tar -xz -C $(BIN_DIR) kubeseal
+	@touch $@
+
 CI_TOOLS := $(BIN_DIR)/.govulncheck-$(GOVULNCHECK_VERSION) $(BIN_DIR)/.actionlint-$(ACTIONLINT_VERSION) $(BIN_DIR)/.hadolint-$(HADOLINT_VERSION) \
 	$(BIN_DIR)/.kubeconform-$(KUBECONFORM_VERSION) $(BIN_DIR)/.kustomize-$(KUSTOMIZE_VERSION) $(BIN_DIR)/.trivy-$(TRIVY_VERSION)
 
@@ -155,7 +164,7 @@ CI_TOOLS := $(BIN_DIR)/.govulncheck-$(GOVULNCHECK_VERSION) $(BIN_DIR)/.actionlin
 tools: $(BIN_DIR)/.golangci-lint-$(GOLANGCI_LINT_VERSION) $(BIN_DIR)/.goose-$(GOOSE_VERSION) $(BIN_DIR)/.sqlc-$(SQLC_VERSION) $(PROTO_TOOLS) ## Install pinned dev tools into ./bin
 
 .PHONY: k8s-tools
-k8s-tools: $(K8S_TOOLS) ## Install kind, kubectl, tilt and helm into ./bin
+k8s-tools: $(K8S_TOOLS) ## Install kind, kubectl, tilt, helm and kubeseal into ./bin
 
 .PHONY: kustomize-tool
 kustomize-tool: $(BIN_DIR)/.kustomize-$(KUSTOMIZE_VERSION) # only kustomize (release.yml › promote)
@@ -304,10 +313,16 @@ check: lint test ## Lint + all tests (the quick local gate; `make ci` runs every
 ##@ CI — what .github/workflows/ci.yml runs (docs/ci-cd.md). MODULES=<dir> limits Go targets to one module.
 # ---------------------------------------------------------------------------
 # Every kustomization that is deployed somewhere; all of them are validated.
-KUSTOMIZATIONS := deploy/k8s/base deploy/k8s/overlays/local deploy/k8s/overlays/prod deploy/k8s/data/local
+KUSTOMIZATIONS := deploy/k8s/base deploy/k8s/overlays/local deploy/k8s/overlays/prod deploy/k8s/data/local deploy/k8s/data/prod \
+	deploy/argocd/bootstrap deploy/argocd/apps $(wildcard deploy/platform/*)
 # Schemas: Kubernetes itself (matching the cluster version) + community schemas for the CRDs
 # (CloudNativePG), pinned to a commit of the catalog.
 KUBECONFORM_K8S := $(patsubst v%,%,$(KUBECTL_VERSION))
+# CustomResourceDefinition objects (from third-party installs: Argo CD, cert-manager…) are skipped: no
+# JSON schema is published for that kind, and the API server validates them on apply. The custom
+# resources themselves (Application, Cluster, SealedSecret…) are validated through CRD_SCHEMAS.
+# Downloaded schemas are cached (one download per schema instead of one per resource).
+KUBECONFORM_CACHE := $(HOME)/.cache/kubeconform
 CRD_SCHEMAS     := https://raw.githubusercontent.com/datreeio/CRDs-catalog/a156431e79b70bc42c4a280a90abc1d5f1045e69/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json
 # Image scan policy: fail on HIGH/CRITICAL vulnerabilities that have a fix available.
 TRIVY_SEVERITY  ?= HIGH,CRITICAL
@@ -340,8 +355,9 @@ lint-docker: $(BIN_DIR)/.hadolint-$(HADOLINT_VERSION) ## hadolint the Dockerfile
 
 .PHONY: lint-k8s
 lint-k8s: $(BIN_DIR)/.kustomize-$(KUSTOMIZE_VERSION) $(BIN_DIR)/.kubeconform-$(KUBECONFORM_VERSION) ## Render every kustomization and validate it against the API schemas (offline from the cluster)
+	@mkdir -p $(KUBECONFORM_CACHE)
 	@for k in $(KUSTOMIZATIONS); do echo "==> kubeconform $$k"; \
-		kustomize build $$k | kubeconform -strict -summary -kubernetes-version $(KUBECONFORM_K8S) \
+		kustomize build $$k | kubeconform -strict -summary -cache $(KUBECONFORM_CACHE) -kubernetes-version $(KUBECONFORM_K8S) -skip CustomResourceDefinition \
 			-schema-location default -schema-location '$(CRD_SCHEMAS)' || exit 1; \
 	done
 
@@ -467,7 +483,7 @@ k8s-addons: $(K8S_TOOLS) ## Install metrics-server, the CloudNativePG operator a
 		--namespace kube-system -f deploy/helm/metrics-server.yaml --wait
 	$(HELM) upgrade --install cnpg cnpg/cloudnative-pg --version $(CNPG_CHART_VERSION) \
 		--namespace cnpg-system --create-namespace -f deploy/helm/cnpg.yaml --wait
-	$(KUBECTL) apply -f deploy/k8s/data/local/namespace.yaml
+	$(KUBECTL) apply -f deploy/k8s/data/base/namespace.yaml
 	$(HELM) upgrade --install redpanda redpanda/redpanda --version $(REDPANDA_CHART_VERSION) \
 		--namespace ticket-booking-data -f deploy/helm/redpanda.yaml --wait --timeout 10m
 
@@ -488,7 +504,7 @@ k8s-deploy: k8s-up k8s-addons k8s-images ## Everything without Tilt: add-ons, da
 
 .PHONY: k8s-validate
 k8s-validate: $(K8S_TOOLS) ## Render every kustomization and validate it against the cluster's API (server-side dry run)
-	@$(KUBECTL) apply -f deploy/k8s/base/namespace.yaml -f deploy/k8s/data/local/namespace.yaml >/dev/null # dry runs need them
+	@$(KUBECTL) apply -f deploy/k8s/base/namespace.yaml -f deploy/k8s/data/base/namespace.yaml >/dev/null # dry runs need them
 	@for k in deploy/k8s/base deploy/k8s/overlays/local deploy/k8s/data/local; do \
 		echo "==> $$k"; $(KUBECTL) kustomize $$k | $(KUBECTL) apply --dry-run=server -f - >/dev/null || exit 1; done
 
@@ -515,6 +531,67 @@ k8s-seed: ## Demo data in the cluster: a published event with SEATS seats (EMPTI
 .PHONY: k8s-rollout-test
 k8s-rollout-test: ## Zero-downtime check: steady traffic through the NodePort while services roll (ARGS="…")
 	cd loadtest/rollout && go run . -kubectl "$(BIN_DIR)/kubectl" -context $(KUBE_CONTEXT) $(ARGS)
+
+# ---------------------------------------------------------------------------
+##@ Production — k3s at home + Argo CD (docs/deployment.md › I). Cloudflare steps are manual.
+# ---------------------------------------------------------------------------
+PROD_CONTEXT := k3s-home
+PROD_KUBECTL := $(BIN_DIR)/kubectl --context $(PROD_CONTEXT)
+# Placeholders replaced by `make prod-config` (they are in git until you run it).
+PROD_DOMAIN_FILES := deploy/argocd/bootstrap/kustomization.yaml deploy/argocd/bootstrap/ingress.yaml \
+	deploy/k8s/overlays/prod/patches/realtime-origins.yaml deploy/k8s/overlays/prod/ingress.yaml
+PROD_R2_FILES := deploy/k8s/data/prod/backup/backup.yaml
+
+.PHONY: prod-config
+prod-config: ## Put your domain and Cloudflare account ID into the prod manifests: make prod-config DOMAIN=example.org R2_ACCOUNT_ID=…
+	@test -n "$(DOMAIN)" -a -n "$(R2_ACCOUNT_ID)" || (echo "usage: make prod-config DOMAIN=<your domain> R2_ACCOUNT_ID=<32-hex account id>" && exit 1)
+	@grep -q 'example\.com' $(PROD_DOMAIN_FILES) || (echo "domain already set — edit $(PROD_DOMAIN_FILES) by hand" && exit 1)
+	sed -i 's/example\.com/$(DOMAIN)/g' $(PROD_DOMAIN_FILES)
+	sed -i 's/R2_ACCOUNT_ID/$(R2_ACCOUNT_ID)/g' $(PROD_R2_FILES)
+	@git --no-pager diff --stat -- $(PROD_DOMAIN_FILES) $(PROD_R2_FILES)
+
+.PHONY: argocd-bootstrap
+argocd-bootstrap: $(K8S_TOOLS) ## Install Argo CD into k3s-home once; from then on it syncs everything from git (main)
+	@# Twice: the first pass creates Argo CD's CRDs; they must be established before anything using them.
+	$(PROD_KUBECTL) apply --server-side --force-conflicts -k deploy/argocd/bootstrap || true
+	$(PROD_KUBECTL) wait crd/applications.argoproj.io crd/applicationsets.argoproj.io --for=condition=Established --timeout=2m
+	$(PROD_KUBECTL) apply --server-side --force-conflicts -k deploy/argocd/bootstrap
+	$(PROD_KUBECTL) apply --server-side -f deploy/argocd/root.yaml
+	$(PROD_KUBECTL) -n argocd rollout status deployment/argocd-server --timeout=5m
+
+.PHONY: argocd-password
+argocd-password: ## Print Argo CD's initial admin password (user: admin) — change it after the first login
+	@$(PROD_KUBECTL) -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d; echo
+
+.PHONY: argocd-ui
+argocd-ui: ## Argo CD UI on http://localhost:8080 without Cloudflare (port-forward)
+	$(PROD_KUBECTL) -n argocd port-forward svc/argocd-server 8080:80
+
+.PHONY: seal-secrets
+seal-secrets: $(K8S_TOOLS) ## Create the production Secrets as SealedSecrets (NAMES="unit …" to (re)create some)
+	CONTEXT=$(PROD_CONTEXT) KUBECTL=$(BIN_DIR)/kubectl KUBESEAL=$(BIN_DIR)/kubeseal NAMES="$(NAMES)" deploy/scripts/seal-secrets.sh
+
+.PHONY: sealed-secrets-key-backup
+sealed-secrets-key-backup: ## Export the Sealed Secrets private key to ~/sealed-secrets-key-<date>.yaml (store it offline, then delete it)
+	@f=$(HOME)/sealed-secrets-key-$$(date +%Y%m%d).yaml; umask 077; \
+	$(PROD_KUBECTL) -n kube-system get secret -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml > $$f; \
+	echo "wrote $$f ($$(grep -c 'tls.key' $$f) key(s)) — copy it to your password manager / offline storage, then: shred -u $$f"
+
+.PHONY: prod-status
+prod-status: ## Argo CD applications, pods and backups in production
+	$(PROD_KUBECTL) -n argocd get applications
+	$(PROD_KUBECTL) get pods -A --field-selector=status.phase!=Succeeded | grep -vE '^kube-system'
+	$(PROD_KUBECTL) -n ticket-booking-data get cluster,backups,scheduledbackups
+
+.PHONY: pg-backup-now
+pg-backup-now: ## Take a base backup of production PostgreSQL to R2 now
+	printf 'apiVersion: postgresql.cnpg.io/v1\nkind: Backup\nmetadata: {name: pg-manual-%s}\nspec: {cluster: {name: pg}, method: plugin, pluginConfiguration: {name: barman-cloud.cloudnative-pg.io}}\n' "$$(date +%Y%m%d%H%M%S)" | \
+		$(PROD_KUBECTL) -n ticket-booking-data create -f -
+	@echo "follow: $(PROD_KUBECTL) -n ticket-booking-data get backups -w"
+
+.PHONY: pg-restore-test
+pg-restore-test: ## Restore the R2 backups into a throw-away cluster pg-restore and compare row counts with pg
+	CONTEXT=$(PROD_CONTEXT) KUBECTL=$(BIN_DIR)/kubectl deploy/scripts/pg-restore-test.sh
 
 # ---------------------------------------------------------------------------
 ##@ Cleanup

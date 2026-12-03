@@ -1,14 +1,48 @@
-# Production overlay. Phase 8 creates it so the release pipeline has somewhere to write image references;
-# Phase 9 adds what production needs (Secrets from a secret manager, ingress, replicas, data services).
+# Production overlay, synced by Argo CD (Application `services`, deploy/argocd/apps/workloads.yaml):
+# the base + public Ingress (api./ws.<domain>, reached through Cloudflare Tunnel) + quota/limits +
+# network policies for the OTel Collector + SealedSecrets (secrets/, `make seal-secrets`).
+# Patches live in patches/ with their reasons.
 #
-# The `images` block is written by .github/workflows/release.yml (job `promote`) with
-# `kustomize edit set image`: every reference is the git SHA of the commit it was built from *and* the
-# digest of the signed image — the digest is what the cluster pulls, the tag is for humans.
-# Do not edit it by hand; to roll back, revert the promote commit.
+# This file is rewritten by .github/workflows/release.yml (job `promote`) with
+# `kustomize edit set image`, which reformats it: keep it in kustomize's own layout and put comments
+# here at the top only (comments elsewhere get moved around).
+# The `images` block: every reference is the git SHA of the commit it was built from *and* the digest
+# of the signed image — the digest is what the cluster pulls, the tag is for humans. Do not edit it by
+# hand; to roll back, revert the promote commit.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
 - ../../base
+- ingress.yaml
+- limits.yaml
+- network-policies.yaml
+- secrets
+patches:
+- path: patches/argocd-jobs.yaml
+  target:
+    kind: Job
+- path: patches/argocd-deployments.yaml
+  target:
+    kind: Deployment
+- path: patches/argocd-hpas.yaml
+  target:
+    kind: HorizontalPodAutoscaler
+- path: patches/otel.yaml
+  target:
+    kind: ConfigMap
+    name: booking-config
+- path: patches/otel.yaml
+  target:
+    kind: ConfigMap
+    name: payment-config
+- path: patches/otel.yaml
+  target:
+    kind: ConfigMap
+    name: realtime-config
+- path: patches/realtime-origins.yaml
+  target:
+    kind: ConfigMap
+    name: realtime-config
 images:
 - name: ticket-booking/booking
   newName: ghcr.io/huydevct/ticket-booking/booking
