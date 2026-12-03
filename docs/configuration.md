@@ -57,7 +57,7 @@ Override on the command line: `make migrate-up SERVICE=payment DB_URL=postgres:/
 | `HTTP_READ_TIMEOUT` | `15s` | | Max time to read the whole request |
 | `HTTP_WRITE_TIMEOUT` | `15s` | | Max time to write the response |
 | `HTTP_IDLE_TIMEOUT` | `60s` | | Keep-alive idle timeout |
-| `HTTP_SHUTDOWN_DELAY` | `0s` | | After SIGTERM, keep serving this long while `/readyz` returns 503 (set ~5–10s on Kubernetes) |
+| `HTTP_SHUTDOWN_DELAY` | `0s` | | After SIGTERM, keep serving this long while `/readyz` returns 503 and every response carries `Connection: close` (clients drop their kept-alive connections). Kubernetes: `2s`, after a 5s `preStop` ([kubernetes.md › Graceful shutdown](kubernetes.md#graceful-shutdown)) |
 | `HTTP_SHUTDOWN_TIMEOUT` | `20s` | | Max time to wait for in-flight requests during shutdown |
 | `LOG_LEVEL` | `info` | | `debug`, `info`, `warn`, `error` |
 | `DOCS_ENABLED` | `true` | | Serve Swagger UI at `/docs` and the spec at `/openapi.yaml` |
@@ -184,6 +184,37 @@ Standard OpenTelemetry variables, read by the SDK ([observability.md](observabil
 | `OTEL_RESOURCE_ATTRIBUTES` | — | Extra attributes, e.g. `deployment.environment=local` |
 | `OTEL_TRACES_EXPORTER` | `otlp` | `none` disables export |
 
+### migrate (`cmd/migrate`, booking and payment)
+
+Applies the migrations embedded in the binary, then exits (a Kubernetes Job; `make migrate-up` with goose stays the local way).
+
+| Variable | Default | Description |
+|---|---|---|
+| `DATABASE_URL` | — (required) | The service's database |
+| `MIGRATE_WAIT` | `60s` | How long to wait for the database to accept connections (Job: `5m`) |
+| `LOG_LEVEL` | `info` | |
+
+## Kubernetes
+
+Values live in `deploy/k8s/base/<svc>/<svc>.env` (ConfigMaps, rolled out on change) and in the overlay's Secrets
+(`deploy/k8s/overlays/local/secrets/*.env`, dev values); `DATABASE_URL` is assembled in each pod spec from the `booking-db` /
+`payment-db` Secrets (`postgres://$(DB_USER):$(DB_PASSWORD)@pg-rw.ticket-booking-data.svc.cluster.local:5432/<db>?sslmode=require`).
+Differences from local development:
+
+| Variable | Kubernetes value | Why |
+|---|---|---|
+| `VALKEY_URL`, `KAFKA_BROKERS`, `BANK_URL` | `*.ticket-booking-data.svc.cluster.local`, `mockbank.ticket-booking.svc…` | Service DNS names |
+| `PAYMENT_ADDR` | `payment-api-headless.ticket-booking.svc.cluster.local:9090` | Headless Service: the gRPC client balances over every pod |
+| `HTTP_SHUTDOWN_DELAY` / `SHUTDOWN_DELAY` | `2s` / `0s` | After `preStop` (5s) — see [kubernetes.md](kubernetes.md#graceful-shutdown) |
+| `GOMEMLIMIT` | the container's memory limit (downward API) | Go GC works harder before the kernel would OOM-kill |
+| `GRPC_REFLECTION` | `false` | |
+| `LOG_LEVEL` | `info` (`debug` for booking in `overlays/local`) | |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | No trace backend in the cluster yet |
+
+Makefile variables: `KIND_CLUSTER` (`ticket-booking`), `IMAGE_TAG` (`dev`), `SEATS` (`k8s-seed`, 100), and the pinned versions
+(`KIND_VERSION`, `KUBECTL_VERSION`, `TILT_VERSION`, `HELM_VERSION`, `*_CHART_VERSION`). Image build arguments: `SERVICE`
+(`booking`, `payment`, `realtime`), `VERSION` (git SHA → `service.version`).
+
 ## Ports
 
 | Port | Process |
@@ -199,6 +230,8 @@ Standard OpenTelemetry variables, read by the SDK ([observability.md](observabil
 | 9200 | mock bank |
 | 5432, 16379, 19092, 8080 | Postgres, Valkey, Redpanda, Redpanda Console |
 | 19090, 3000, 4318, 3200 | Prometheus, Grafana, Tempo OTLP/HTTP, Tempo API (`make obs-up`) |
+| 30080, 30085 | booking API, realtime in the kind cluster (NodePorts, bound to 127.0.0.1) |
+| 10350 | Tilt UI |
 
 Durations use Go syntax: `300ms`, `15s`, `10m`, `720h`.
 

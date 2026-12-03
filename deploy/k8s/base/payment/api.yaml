@@ -1,0 +1,97 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payment-api
+  labels: {app.kubernetes.io/name: payment-api, app.kubernetes.io/component: api}
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels: {app.kubernetes.io/name: payment-api}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: payment-api, app.kubernetes.io/component: api}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9091"
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30 # preStop 5s + SHUTDOWN_TIMEOUT 20s + margin
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: payment-api}
+      containers:
+        - name: api
+          image: ticket-booking/payment
+          command: ["/app/api"]
+          ports:
+            - {name: grpc, containerPort: 9090}
+            - {name: admin, containerPort: 9091}
+          envFrom:
+            - configMapRef: {name: payment-config}
+            - secretRef: {name: payment-secrets}
+          env:
+            - name: DB_USER
+              valueFrom: {secretKeyRef: {name: payment-db, key: username}}
+            - name: DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: payment-db, key: password}}
+            - name: DATABASE_URL
+              value: postgres://$(DB_USER):$(DB_PASSWORD)@pg-rw.ticket-booking-data.svc.cluster.local:5432/payment?sslmode=require
+            - name: GOMEMLIMIT
+              valueFrom: {resourceFieldRef: {resource: limits.memory}}
+          resources:
+            requests: {cpu: 50m, memory: 96Mi}
+            limits: {memory: 96Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          startupProbe:
+            httpGet: {path: /healthz, port: admin}
+            periodSeconds: 1
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /healthz, port: admin}
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            # The admin /readyz (database + schema). The gRPC health service on :9090 serves the
+            # same purpose for gRPC-aware load balancers and reports NOT_SERVING during shutdown.
+            httpGet: {path: /readyz, port: admin}
+            periodSeconds: 5
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              sleep: {seconds: 5}
+---
+# Headless: DNS answers with the pod IPs, the gRPC client (round_robin) spreads calls over them.
+apiVersion: v1
+kind: Service
+metadata:
+  name: payment-api-headless
+  labels: {app.kubernetes.io/name: payment-api}
+spec:
+  clusterIP: None
+  selector: {app.kubernetes.io/name: payment-api}
+  ports:
+    - {name: grpc, port: 9090, targetPort: grpc}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: payment-api
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: payment-api}

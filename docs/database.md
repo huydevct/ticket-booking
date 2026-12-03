@@ -454,6 +454,12 @@ Payment migrations: see [Payment database › Migrations](#migrations-payment).
 Workflow and rules: [development.md › Database migrations](development.md#database-migrations).
 The same files are embedded into the binary (`migrations.FS`) and applied by the tests through the goose library.
 
+**On Kubernetes** a Job runs `/app/migrate` (`pkg/migrate`: the same embedded files, goose, a session advisory lock so concurrent runs
+serialize) before each rollout. Every process that owns a database includes the schema version in `/readyz`: it reports unready until
+`goose_db_version` holds the newest migration embedded in its binary, so new pods never take traffic against an old schema. Migrations
+must therefore stay **expand/contract** compatible: during a rollout, the previous version runs against the new schema.
+Each service has its own role (`booking`, `payment`) that owns its database; neither can open the other's.
+
 ## Useful queries
 
 ```sql

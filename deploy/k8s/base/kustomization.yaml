@@ -1,0 +1,15 @@
+# The application, environment-neutral: no secrets, no replicas tuned for one machine, no node ports.
+# Overlays add those (overlays/local today; overlays/prod in Phase 9).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ticket-booking
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: ticket-booking
+    includeTemplates: true
+resources:
+  - namespace.yaml
+  - network-policies.yaml
+  - booking
+  - payment
+  - realtime

@@ -3,6 +3,9 @@
 /dist/
 /coverage/
 /loadtest/results/
+/loadtest/sagachaos/sagachaos
+/loadtest/wsfanout/wsfanout
+/loadtest/rollout/rollout
 *.test
 *.out
 *.prof

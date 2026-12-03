@@ -25,6 +25,9 @@ many users competing for the same seat, consistent payments, asynchronous event 
   pprof on internal admin ports ([docs/observability.md](docs/observability.md))
 - **Measured optimization**: the outbox relay wakes up on `LISTEN/NOTIFY` instead of waiting for its poll — checkout p50 204 → 35 ms
   ([ADR-0016](docs/adr/0016-outbox-relay-listen-notify.md))
+- **Kubernetes**: distroless non-root images, kind cluster with Calico, Kustomize base/overlays, Tilt; CloudNativePG and Redpanda
+  operators/charts; schema-gated readiness + migration Jobs, HPA, PDBs, default-deny NetworkPolicies (verified), Pod Security
+  `restricted`, measured zero-downtime rollouts ([docs/kubernetes.md](docs/kubernetes.md))
 - Service-to-service auth with short-lived JWTs, gRPC interceptors (logging, Prometheus metrics, recovery), `buf` lint + breaking-change checks
 - RFC 9457 error responses, cursor pagination, request IDs, structured logging, graceful shutdown
 - OpenAPI 3 spec with Swagger UI, enforced by contract tests
@@ -53,6 +56,9 @@ make run SERVICE=realtime                                    # terminal 6 (optio
 ```
 
 Then open **http://localhost:8000/docs** (Swagger UI). Run the tests with `make check`.
+
+Or everything in a local Kubernetes cluster: `make k8s-tools && make tilt-up` → http://localhost:30080/docs
+(step by step: [docs/deployment.md](docs/deployment.md)).
 For traces, metrics and dashboards: `make obs-up`, uncomment `OTEL_EXPORTER_OTLP_ENDPOINT` in the `.env` files, open http://localhost:3000.
 
 Details: [docs/getting-started.md](docs/getting-started.md).
@@ -62,11 +68,13 @@ Details: [docs/getting-started.md](docs/getting-started.md).
 | Document | Contents |
 |---|---|
 | [Getting started](docs/getting-started.md) | Setup, running the code, running tests, troubleshooting |
+| [Deployment runbook](docs/deployment.md) | Step by step with checks: compose, observability stack, images, local Kubernetes, day-2 operations, teardown |
 | [API](docs/api.md) | Endpoints, authentication, errors, pagination, Swagger |
 | [API flows](docs/api-flows.md) | Step by step: what each endpoint does inside (layers, SQL, transactions, errors) |
 | [Payments](docs/payments.md) | Payment service, checkout saga (Kafka commands/events), gRPC API, ledger, bank resilience, reconciliation, mock bank |
 | [Realtime & flash sales](docs/realtime.md) | Live seat map (WebSocket protocol, fan-out, backpressure, capacity), waiting room, rate limits |
 | [Observability](docs/observability.md) | Traces, metrics, logs, SLOs and alerts, dashboard, slow request → span walkthrough, pprof, benchmarks |
+| [Kubernetes](docs/kubernetes.md) | Images, manifests, probes, graceful shutdown, security, data services, Tilt — and why |
 | [Database](docs/database.md) | ER diagram, tables, constraints, indexes, queries, locking (booking and payment databases) |
 | [Architecture](docs/architecture.md) | Components, layers, data model, key flows |
 | [Development](docs/development.md) | Repo layout, Make targets, code/test/migration/API/ADR conventions |

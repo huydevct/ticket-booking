@@ -1,0 +1,40 @@
+# Local kind cluster: `tilt up` (or `make k8s-deploy`). Data services: deploy/k8s/data/local.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+images:
+  # Tilt replaces these with the images it just built; `make k8s-deploy` loads :dev into kind.
+  - {name: ticket-booking/booking, newTag: dev}
+  - {name: ticket-booking/payment, newTag: dev}
+  - {name: ticket-booking/realtime, newTag: dev}
+secretGenerator:
+  - name: booking-secrets
+    namespace: ticket-booking
+    envs: [secrets/booking.env]
+  - name: payment-secrets
+    namespace: ticket-booking
+    envs: [secrets/payment.env]
+  # Database logins. The same values are the role passwords on the PostgreSQL side
+  # (deploy/k8s/data/local), which CloudNativePG reads from its own namespace.
+  - name: booking-db
+    namespace: ticket-booking
+    type: kubernetes.io/basic-auth
+    literals: [username=booking, password=local-booking-db-password]
+  - name: payment-db
+    namespace: ticket-booking
+    type: kubernetes.io/basic-auth
+    literals: [username=payment, password=local-payment-db-password]
+patches:
+  # Reachable from the host through kind's port mappings (deploy/kind/cluster.yaml).
+  - target: {kind: Service, name: booking-api}
+    patch: |
+      - {op: add, path: /spec/type, value: NodePort}
+      - {op: add, path: /spec/ports/0/nodePort, value: 30080}
+  - target: {kind: Service, name: realtime}
+    patch: |
+      - {op: add, path: /spec/type, value: NodePort}
+      - {op: add, path: /spec/ports/0/nodePort, value: 30085}
+  - target: {kind: ConfigMap, name: booking-config}
+    patch: |
+      - {op: add, path: /data/LOG_LEVEL, value: debug}

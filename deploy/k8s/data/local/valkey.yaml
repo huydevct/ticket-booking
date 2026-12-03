@@ -1,0 +1,55 @@
+# Valkey for waiting rooms, rate limits and seat locks. Ephemeral on purpose: its data is short-lived
+# (queues expire with the event, buckets refill in seconds); PostgreSQL stays the source of truth.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: valkey
+  labels: {app.kubernetes.io/name: valkey}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/name: valkey}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: valkey}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: valkey
+          image: valkey/valkey:9.2.1-alpine
+          args: ["--save", "", "--appendonly", "no", "--maxmemory", "96mb", "--maxmemory-policy", "noeviction"]
+          ports:
+            - {name: valkey, containerPort: 6379}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          readinessProbe:
+            exec: {command: [valkey-cli, ping]}
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: valkey}
+            periodSeconds: 10
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      volumes:
+        - {name: data, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: valkey
+  labels: {app.kubernetes.io/name: valkey}
+spec:
+  selector: {app.kubernetes.io/name: valkey}
+  ports:
+    - {name: valkey, port: 6379, targetPort: valkey}

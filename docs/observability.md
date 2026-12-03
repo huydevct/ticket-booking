@@ -98,7 +98,7 @@ Prometheus runs with `--enable-feature=exemplar-storage`.
 | booking-worker (`:9093`) | `kafka_consumer_messages_total{topic,outcome}`, `kafka_consumer_handle_seconds{topic}` (exemplars) | `outbox_*`, `checkout_saga_transitions_total{from,to}` |
 | payment-api (`:9091`) | `grpc_server_handled_total{grpc_method,grpc_code}`, `grpc_server_handling_seconds{grpc_method}` (exemplars) | `bank_*` |
 | payment-worker (`:9092`) | as booking-worker | `outbox_*`, `bank_*`, `reconciliation_*` |
-| realtime (`:9094`) | `realtime_feed_records_total{outcome}`, `realtime_feed_delay_seconds` (exemplars) | `realtime_connections`, drops, rejections ([realtime.md](realtime.md#metrics)) |
+| realtime (`:9094`) | `realtime_feed_records_total{outcome}`, `realtime_feed_delay_seconds` (exemplars) | `realtime_connections`, drops, rejections ([realtime.md](realtime.md#metrics-admin-port-9094)) |
 | all | | Go runtime (`go_*`) and process (`process_*`) collectors |
 | Tempo → Prometheus | `traces_service_graph_request_total{client,server}`, `traces_spanmetrics_*` | Generated from spans |
 

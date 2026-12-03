@@ -119,7 +119,8 @@ func run() error {
 	stop() // a second Ctrl+C now kills the process immediately
 
 	// Graceful shutdown:
-	// 1. report not-ready so the load balancer stops sending new traffic,
+	// 1. report not-ready so the load balancer stops sending new traffic, and answer every request
+	//    with "Connection: close" so clients drop their kept-alive connections to this instance,
 	// 2. keep serving during ShutdownDelay while that propagates,
 	// 3. stop accepting connections and wait for in-flight requests (bounded by ShutdownTimeout).
 	logger.Info("shutdown started", slog.Duration("delay", cfg.HTTP.ShutdownDelay))

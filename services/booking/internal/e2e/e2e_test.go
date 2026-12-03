@@ -190,6 +190,7 @@ type response struct {
 	status int
 	header http.Header
 	body   []byte
+	close  bool // the server answered "Connection: close" (Go moves that header into Response.Close)
 }
 
 func (r response) json(t *testing.T, dst any) {
@@ -253,7 +254,7 @@ func (e *env) do(method, path string, body any, opts ...opt) response {
 		e.t.Fatal(err)
 	}
 	e.validate(req, res, resBody)
-	return response{status: res.StatusCode, header: res.Header, body: resBody}
+	return response{status: res.StatusCode, header: res.Header, body: resBody, close: res.Close}
 }
 
 func (e *env) validate(req *http.Request, res *http.Response, body []byte) {

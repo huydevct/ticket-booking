@@ -1,0 +1,28 @@
+# Redpanda (chart redpanda/redpanda, version pinned in the Makefile), sized for a laptop.
+# Production would keep 3 brokers, TLS, SASL and topic replication factor 3.
+statefulset:
+  replicas: 1
+  budget: {maxUnavailable: 1}
+tls:
+  enabled: false # no cert-manager in the local cluster; traffic stays inside it
+external:
+  enabled: false # clients run in the cluster; nothing is exposed
+auth:
+  sasl: {enabled: false}
+console:
+  enabled: false
+resources:
+  cpu:
+    cores: 1
+    overprovisioned: true # share the CPU with everything else on the laptop
+  memory:
+    container:
+      max: 1.5Gi
+storage:
+  persistentVolume:
+    size: 2Gi
+tuning:
+  tune_aio_events: false # needs a privileged init container
+config:
+  cluster:
+    default_topic_replications: 1

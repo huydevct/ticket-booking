@@ -15,12 +15,14 @@ import (
 
 	"github.com/huydevct/ticket-booking/pkg/admin"
 	"github.com/huydevct/ticket-booking/pkg/clock"
+	"github.com/huydevct/ticket-booking/pkg/migrate"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/authn"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/httpapi"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/postgres"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/valkey"
 	"github.com/huydevct/ticket-booking/services/booking/internal/app"
 	"github.com/huydevct/ticket-booking/services/booking/internal/config"
+	"github.com/huydevct/ticket-booking/services/booking/migrations"
 )
 
 // Deps are the runtime dependencies of the server.
@@ -85,9 +87,13 @@ func New(d Deps) (*Server, error) {
 		return nil, err
 	}
 
+	schemaReady, err := migrate.SchemaCheck(migrations.FS, d.Pool)
+	if err != nil {
+		return nil, err
+	}
 	readiness := httpapi.NewReadiness(func(ctx context.Context) error {
-		if err := d.Pool.Ping(ctx); err != nil {
-			return fmt.Errorf("postgres: %w", err)
+		if err := schemaReady(ctx); err != nil {
+			return err
 		}
 		// Valkey is a hard dependency only for the redis hold strategy. Otherwise it serves the
 		// waiting room and the rate limiter, which degrade on their own (503 / fail open): an

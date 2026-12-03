@@ -19,6 +19,7 @@ import (
 	"github.com/huydevct/ticket-booking/pkg/clock"
 	"github.com/huydevct/ticket-booking/pkg/kafkax"
 	"github.com/huydevct/ticket-booking/pkg/logx"
+	"github.com/huydevct/ticket-booking/pkg/migrate"
 	"github.com/huydevct/ticket-booking/pkg/svcauth"
 	"github.com/huydevct/ticket-booking/pkg/tracing"
 	"github.com/huydevct/ticket-booking/services/booking/internal/adapter/paymentgrpc"
@@ -26,6 +27,7 @@ import (
 	"github.com/huydevct/ticket-booking/services/booking/internal/app"
 	"github.com/huydevct/ticket-booking/services/booking/internal/config"
 	"github.com/huydevct/ticket-booking/services/booking/internal/server"
+	"github.com/huydevct/ticket-booking/services/booking/migrations"
 )
 
 func main() {
@@ -90,8 +92,12 @@ func run() error {
 		return err
 	}
 
+	schemaReady, err := migrate.SchemaCheck(migrations.FS, pool)
+	if err != nil {
+		return err
+	}
 	adminSrv := &http.Server{Addr: cfg.AdminAddr, Handler: admin.Handler(reg, func(ctx context.Context) error {
-		if err := pool.Ping(ctx); err != nil {
+		if err := schemaReady(ctx); err != nil { // also pings the database
 			return err
 		}
 		return kafkax.Ping(ctx, producer)

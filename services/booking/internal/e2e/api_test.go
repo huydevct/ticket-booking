@@ -24,9 +24,18 @@ func TestOpsEndpoints(t *testing.T) {
 		t.Error("/docs must serve Swagger UI")
 	}
 
+	if e.do(http.MethodGet, "/healthz", nil).close {
+		t.Error(`"Connection: close" before shutdown, want keep-alive`)
+	}
 	e.srv.Readiness.SetShuttingDown()
 	expectStatus(t, e.do(http.MethodGet, "/readyz", nil), http.StatusServiceUnavailable)
-	expectStatus(t, e.do(http.MethodGet, "/healthz", nil), http.StatusOK) // liveness is unaffected
+	live := e.do(http.MethodGet, "/healthz", nil)
+	expectStatus(t, live, http.StatusOK) // liveness is unaffected
+	// While draining, clients are told to drop their kept-alive connection (and reconnect through
+	// the load balancer to another instance) instead of having it closed under them by Shutdown.
+	if !live.close {
+		t.Error(`no "Connection: close" while shutting down`)
+	}
 }
 
 func TestAuthFlow(t *testing.T) {

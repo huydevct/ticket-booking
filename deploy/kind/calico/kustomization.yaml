@@ -1,0 +1,19 @@
+# Calico CNI for the kind cluster (make k8s-up). Pinned release manifest + the pod CIDR of
+# deploy/kind/cluster.yaml.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/calico.yaml
+patches:
+  - target: {kind: DaemonSet, name: calico-node, namespace: kube-system}
+    patch: |
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata: {name: calico-node, namespace: kube-system}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: calico-node
+                env:
+                  - {name: CALICO_IPV4POOL_CIDR, value: 10.244.0.0/16}

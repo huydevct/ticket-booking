@@ -1,0 +1,161 @@
+# Zero trust inside the namespace: every pod starts with no ingress and no egress, then each
+# workload gets exactly the connections it needs. A compromised pod cannot reach the other
+# service's database, the bank, or the internet.
+#
+# Data services live in namespace ticket-booking-data (selected by its automatic
+# kubernetes.io/metadata.name label). Probes come from the kubelet on the node; NetworkPolicy
+# implementations, kindnet included, always allow node-local traffic, so admin ports need no rule.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+---
+# Everything that owns a database: APIs, workers and migration Jobs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-clients
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [booking-api, booking-worker, booking-migrate, payment-api, payment-worker, payment-migrate]
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: ticket-booking-data}
+          podSelector:
+            matchLabels: {cnpg.io/cluster: pg}
+      ports: [{port: 5432}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kafka-clients
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [booking-worker, payment-worker, realtime]
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: ticket-booking-data}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: redpanda}
+      ports: [{port: 9093}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: booking-api
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: booking-api}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports: [{port: 8000}] # public API, from anywhere (ingress / NodePort)
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: ticket-booking-data}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: valkey}
+      ports: [{port: 6379}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: realtime
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: realtime}
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{port: 8085}] # public WebSocket
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: payment-api
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: payment-api}
+  policyTypes: [Ingress]
+  ingress:
+    - from: # only booking's worker calls payment (GetPayment when a saga step times out)
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: booking-worker}
+      ports: [{port: 9090}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: booking-worker-to-payment
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: booking-worker}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: payment-api}
+      ports: [{port: 9090}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bank-clients
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [payment-api, payment-worker]
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: mockbank}
+      ports: [{port: 9200}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mockbank
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: mockbank}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [payment-api, payment-worker]
+      ports: [{port: 9200}]

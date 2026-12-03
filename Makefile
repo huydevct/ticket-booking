@@ -26,6 +26,11 @@ SQLC_VERSION          := v1.31.1
 BUF_VERSION           := v1.75.0
 PROTOC_GEN_GO_VERSION := v1.36.12
 PROTOC_GEN_GO_GRPC_VERSION := v1.6.2
+# Kubernetes (Phase 7). kubectl must stay within one minor version of the cluster (KIND_NODE_IMAGE).
+KIND_VERSION          := v0.33.0
+KUBECTL_VERSION       := v1.35.8
+TILT_VERSION          := 0.37.9
+HELM_VERSION          := v3.22.1
 
 # Tools are installed per-project into ./bin so every machine/CI uses the same versions.
 BIN_DIR := $(CURDIR)/bin
@@ -84,8 +89,33 @@ $(BIN_DIR)/.protoc-gen-go-grpc-$(PROTOC_GEN_GO_GRPC_VERSION):
 
 PROTO_TOOLS := $(BIN_DIR)/.buf-$(BUF_VERSION) $(BIN_DIR)/.protoc-gen-go-$(PROTOC_GEN_GO_VERSION) $(BIN_DIR)/.protoc-gen-go-grpc-$(PROTOC_GEN_GO_GRPC_VERSION)
 
+$(BIN_DIR)/.kind-$(KIND_VERSION):
+	@mkdir -p $(BIN_DIR) && rm -f $(BIN_DIR)/.kind-*
+	GOBIN=$(BIN_DIR) go install sigs.k8s.io/kind@$(KIND_VERSION)
+	@touch $@
+
+$(BIN_DIR)/.kubectl-$(KUBECTL_VERSION):
+	@mkdir -p $(BIN_DIR) && rm -f $(BIN_DIR)/.kubectl-*
+	curl -sSfLo $(BIN_DIR)/kubectl https://dl.k8s.io/release/$(KUBECTL_VERSION)/bin/linux/amd64/kubectl && chmod +x $(BIN_DIR)/kubectl
+	@touch $@
+
+$(BIN_DIR)/.tilt-$(TILT_VERSION):
+	@mkdir -p $(BIN_DIR) && rm -f $(BIN_DIR)/.tilt-*
+	curl -sSfL https://github.com/tilt-dev/tilt/releases/download/v$(TILT_VERSION)/tilt.$(TILT_VERSION).linux.x86_64.tar.gz | tar -xz -C $(BIN_DIR) tilt
+	@touch $@
+
+$(BIN_DIR)/.helm-$(HELM_VERSION):
+	@mkdir -p $(BIN_DIR) && rm -f $(BIN_DIR)/.helm-*
+	curl -sSfL https://get.helm.sh/helm-$(HELM_VERSION)-linux-amd64.tar.gz | tar -xz -C $(BIN_DIR) --strip-components=1 linux-amd64/helm
+	@touch $@
+
+K8S_TOOLS := $(BIN_DIR)/.kind-$(KIND_VERSION) $(BIN_DIR)/.kubectl-$(KUBECTL_VERSION) $(BIN_DIR)/.tilt-$(TILT_VERSION) $(BIN_DIR)/.helm-$(HELM_VERSION)
+
 .PHONY: tools
 tools: $(BIN_DIR)/.golangci-lint-$(GOLANGCI_LINT_VERSION) $(BIN_DIR)/.goose-$(GOOSE_VERSION) $(BIN_DIR)/.sqlc-$(SQLC_VERSION) $(PROTO_TOOLS) ## Install pinned dev tools into ./bin
+
+.PHONY: k8s-tools
+k8s-tools: $(K8S_TOOLS) ## Install kind, kubectl, tilt and helm into ./bin
 
 # ---------------------------------------------------------------------------
 ##@ Local infrastructure (docker compose)
@@ -295,6 +325,92 @@ ws-fanout: ## Realtime: memory of N WebSocket connections + fan-out latency of o
 run-worker: ## Run the background worker with services/<svc>/.env
 	@test -f $(SERVICE_ENV) || (echo "missing $(SERVICE_ENV) — run: cp $(SERVICE_ENV).example $(SERVICE_ENV)" && exit 1)
 	set -a && . ./$(SERVICE_ENV) && set +a && go run ./services/$(SERVICE)/cmd/worker
+
+# ---------------------------------------------------------------------------
+##@ Kubernetes (kind + Tilt) — docs/kubernetes.md
+# ---------------------------------------------------------------------------
+KIND_CLUSTER     := ticket-booking
+KUBE_CONTEXT     := kind-$(KIND_CLUSTER)
+KUBECTL          := $(BIN_DIR)/kubectl --context $(KUBE_CONTEXT)
+HELM             := $(BIN_DIR)/helm --kube-context $(KUBE_CONTEXT)
+CNPG_CHART_VERSION           := 0.29.2
+REDPANDA_CHART_VERSION       := 26.3.1
+METRICS_SERVER_CHART_VERSION := 3.14.0
+IMAGES           := booking payment realtime
+IMAGE_TAG        ?= dev
+
+.PHONY: k8s-up
+k8s-up: $(K8S_TOOLS) ## Create the local kind cluster (1 control plane + 2 workers, Calico CNI)
+	@kind get clusters 2>/dev/null | grep -qx $(KIND_CLUSTER) || kind create cluster --config deploy/kind/cluster.yaml
+	$(KUBECTL) apply --server-side -k deploy/kind/calico >/dev/null
+	$(KUBECTL) wait nodes --all --for=condition=Ready --timeout=5m
+	@$(KUBECTL) cluster-info | head -1
+
+.PHONY: k8s-down
+k8s-down: ## Delete the kind cluster and everything in it
+	kind delete cluster --name $(KIND_CLUSTER)
+
+.PHONY: k8s-addons
+k8s-addons: $(K8S_TOOLS) ## Install metrics-server, the CloudNativePG operator and Redpanda with Helm (idempotent)
+	$(HELM) repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/ --force-update >/dev/null
+	$(HELM) repo add cnpg https://cloudnative-pg.github.io/charts --force-update >/dev/null
+	$(HELM) repo add redpanda https://charts.redpanda.com --force-update >/dev/null
+	$(HELM) upgrade --install metrics-server metrics-server/metrics-server --version $(METRICS_SERVER_CHART_VERSION) \
+		--namespace kube-system -f deploy/helm/metrics-server.yaml --wait
+	$(HELM) upgrade --install cnpg cnpg/cloudnative-pg --version $(CNPG_CHART_VERSION) \
+		--namespace cnpg-system --create-namespace -f deploy/helm/cnpg.yaml --wait
+	$(KUBECTL) apply -f deploy/k8s/data/local/namespace.yaml
+	$(HELM) upgrade --install redpanda redpanda/redpanda --version $(REDPANDA_CHART_VERSION) \
+		--namespace ticket-booking-data -f deploy/helm/redpanda.yaml --wait --timeout 10m
+
+.PHONY: k8s-images
+k8s-images: ## Build the service images (buildx, linux/amd64) and load them into kind
+	@for s in $(IMAGES); do \
+		docker buildx build --platform linux/amd64 --load --build-arg SERVICE=$$s \
+			--build-arg VERSION=$$(git rev-parse --short=12 HEAD) -t ticket-booking/$$s:$(IMAGE_TAG) . && \
+		kind load docker-image --name $(KIND_CLUSTER) ticket-booking/$$s:$(IMAGE_TAG) || exit 1; \
+	done
+
+.PHONY: k8s-deploy
+k8s-deploy: k8s-up k8s-addons k8s-images ## Everything without Tilt: add-ons, data services, migrations, services
+	$(KUBECTL) apply -k deploy/k8s/data/local
+	$(KUBECTL) -n ticket-booking-data wait cluster/pg --for=condition=Ready --timeout=5m
+	$(KUBECTL) -n ticket-booking delete job booking-migrate payment-migrate --ignore-not-found # a Job's template is immutable
+	$(KUBECTL) apply -k deploy/k8s/overlays/local
+	$(KUBECTL) -n ticket-booking wait job/booking-migrate job/payment-migrate --for=condition=Complete --timeout=5m
+	@for d in booking-api booking-worker payment-api payment-worker mockbank realtime; do \
+		$(KUBECTL) -n ticket-booking rollout status deployment/$$d --timeout=5m || exit 1; done
+	@echo "booking API: http://localhost:30080/docs   realtime: ws://localhost:30085"
+
+.PHONY: k8s-validate
+k8s-validate: $(K8S_TOOLS) ## Render every kustomization and validate it against the cluster's API (server-side dry run)
+	@$(KUBECTL) apply -f deploy/k8s/base/namespace.yaml -f deploy/k8s/data/local/namespace.yaml >/dev/null # dry runs need them
+	@for k in deploy/k8s/base deploy/k8s/overlays/local deploy/k8s/data/local; do \
+		echo "==> $$k"; $(KUBECTL) kustomize $$k | $(KUBECTL) apply --dry-run=server -f - >/dev/null || exit 1; done
+
+.PHONY: tilt-up
+tilt-up: k8s-up ## Create the cluster if needed and start Tilt (UI on http://localhost:10350)
+	tilt up --context $(KUBE_CONTEXT)
+
+.PHONY: tilt-down
+tilt-down: ## Remove what Tilt deployed (the cluster stays; make k8s-down removes it)
+	tilt down --context $(KUBE_CONTEXT)
+
+.PHONY: k8s-netpol-check
+k8s-netpol-check: ## Verify the NetworkPolicies: what each workload may and may not reach
+	KUBECTL=$(BIN_DIR)/kubectl deploy/scripts/netpol-check.sh --context $(KUBE_CONTEXT)
+
+.PHONY: k8s-psql
+k8s-psql: ## psql (as superuser) into a database in the cluster: make k8s-psql SERVICE=payment
+	$(KUBECTL) -n ticket-booking-data exec -it pg-1 -c postgres -- psql -d $(DB_NAME)
+
+.PHONY: k8s-seed
+k8s-seed: ## Demo data in the cluster: a published event with SEATS seats (EMPTIES the booking tables first)
+	$(KUBECTL) -n ticket-booking-data exec -i pg-1 -c postgres -- psql -q -d booking -v users=0 -v seats=$(or $(SEATS),100) < loadtest/seed.sql
+
+.PHONY: k8s-rollout-test
+k8s-rollout-test: ## Zero-downtime check: steady traffic through the NodePort while services roll (ARGS="…")
+	cd loadtest/rollout && go run . -kubectl "$(BIN_DIR)/kubectl" -context $(KUBE_CONTEXT) $(ARGS)
 
 # ---------------------------------------------------------------------------
 ##@ Cleanup

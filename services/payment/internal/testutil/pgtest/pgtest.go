@@ -4,15 +4,13 @@ package pgtest
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	_ "github.com/jackc/pgx/v5/stdlib" // database/sql driver "pgx", used by goose
-	"github.com/pressly/goose/v3"
 	"github.com/testcontainers/testcontainers-go"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 
+	"github.com/huydevct/ticket-booking/pkg/migrate"
 	"github.com/huydevct/ticket-booking/pkg/tracing"
 	"github.com/huydevct/ticket-booking/services/payment/migrations"
 )
@@ -63,22 +61,10 @@ func Start(ctx context.Context) (*DB, error) {
 	return db, nil
 }
 
-// Migrate applies every embedded migration to the database at url.
+// Migrate applies every embedded migration to the database at url, exactly like the migrate command.
 func Migrate(ctx context.Context, url string) error {
-	sqlDB, err := sql.Open("pgx", url)
-	if err != nil {
-		return fmt.Errorf("open sql db: %w", err)
-	}
-	defer sqlDB.Close()
-
-	provider, err := goose.NewProvider(goose.DialectPostgres, sqlDB, migrations.FS)
-	if err != nil {
-		return fmt.Errorf("create goose provider: %w", err)
-	}
-	if _, err := provider.Up(ctx); err != nil {
-		return fmt.Errorf("apply migrations: %w", err)
-	}
-	return nil
+	_, err := migrate.Up(ctx, url, migrations.FS)
+	return err
 }
 
 // Reset deletes all data so each test starts from an empty database.

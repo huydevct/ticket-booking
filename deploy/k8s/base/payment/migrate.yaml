@@ -1,0 +1,43 @@
+# Applies payment's migrations (embedded in the image) before the new version serves traffic:
+# until it has run, the new pods' /readyz fails the schema check and the rollout waits.
+# A Job's pod template is immutable: tools delete and recreate it on each deploy (Tilt does;
+# Argo CD in Phase 9 runs it as a PreSync hook).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: payment-migrate
+  labels: {app.kubernetes.io/name: payment-migrate, app.kubernetes.io/component: migration}
+spec:
+  backoffLimit: 4
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: payment-migrate, app.kubernetes.io/component: migration}
+    spec:
+      restartPolicy: Never # each retry is a new pod: the logs of failed attempts stay readable
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: migrate
+          image: ticket-booking/payment
+          command: ["/app/migrate"]
+          env:
+            - name: DB_USER
+              valueFrom: {secretKeyRef: {name: payment-db, key: username}}
+            - name: DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: payment-db, key: password}}
+            - name: DATABASE_URL
+              value: postgres://$(DB_USER):$(DB_PASSWORD)@pg-rw.ticket-booking-data.svc.cluster.local:5432/payment?sslmode=require
+            - name: MIGRATE_WAIT
+              value: 5m # PostgreSQL may still be starting on a fresh cluster
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}

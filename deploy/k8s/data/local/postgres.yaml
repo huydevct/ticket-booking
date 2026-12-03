@@ -1,0 +1,38 @@
+# PostgreSQL managed by CloudNativePG: the operator creates the pods, services (pg-rw = primary,
+# pg-ro, pg-r), TLS certificates, roles and databases, and handles failover and backups.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: pg
+spec:
+  instances: 1 # 3 for a primary + 2 standbys with automatic failover; 1 is enough on a laptop
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7-minimal-trixie # same version as compose.yaml
+  storage:
+    size: 2Gi
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 512Mi}
+  postgresql:
+    parameters:
+      max_connections: "200"
+  bootstrap:
+    initdb: # first database, owned by its service's role
+      database: booking
+      owner: booking
+      secret: {name: booking-db}
+  managed:
+    roles:
+      - name: payment
+        ensure: present
+        login: true
+        passwordSecret: {name: payment-db}
+---
+# One database per service, same instance (docs/architecture.md): no service reads another's tables.
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: payment
+spec:
+  name: payment
+  owner: payment
+  cluster: {name: pg}

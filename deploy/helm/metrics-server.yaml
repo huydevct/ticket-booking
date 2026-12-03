@@ -1,0 +1,3 @@
+# metrics-server feeds CPU/memory usage to the HorizontalPodAutoscalers (and `kubectl top`).
+args:
+  - --kubelet-insecure-tls # kind's kubelets serve self-signed certificates

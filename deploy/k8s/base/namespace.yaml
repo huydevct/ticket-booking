@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ticket-booking
+  labels:
+    # Pod Security Admission: reject any pod that runs as root, escalates privileges, keeps Linux
+    # capabilities or uses host namespaces/paths. Every workload here must pass "restricted".
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest

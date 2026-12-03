@@ -1,0 +1,63 @@
+# Who may reach the data services: the app pods that need them, the data pods themselves
+# (PostgreSQL replication, Redpanda's internal RPC) and the CloudNativePG operator.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres
+spec:
+  podSelector:
+    matchLabels: {cnpg.io/cluster: pg}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: ticket-booking}
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [booking-api, booking-worker, booking-migrate, payment-api, payment-worker, payment-migrate]
+      ports: [{port: 5432}]
+    - from: # replicas and the instance manager's own connections
+        - podSelector:
+            matchLabels: {cnpg.io/cluster: pg}
+    - from: # the operator: status endpoint (8000) and PostgreSQL
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: cnpg-system}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: valkey
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: valkey}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: ticket-booking}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: booking-api}
+      ports: [{port: 6379}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redpanda
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: redpanda}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: ticket-booking}
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [booking-worker, payment-worker, realtime]
+      ports: [{port: 9093}]
+    - from: # brokers, the chart's configuration jobs and rpk inside the namespace
+        - podSelector: {}

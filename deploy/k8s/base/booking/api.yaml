@@ -1,0 +1,118 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: booking-api
+  labels: {app.kubernetes.io/name: booking-api, app.kubernetes.io/component: api}
+spec:
+  # No replicas: the HorizontalPodAutoscaler owns the count (an apply would reset it otherwise).
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0 # never below the current capacity during a rollout
+      maxSurge: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: booking-api}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: booking-api, app.kubernetes.io/component: api}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9095"
+    spec:
+      automountServiceAccountToken: false # the app never talks to the Kubernetes API
+      # preStop 5s + HTTP_SHUTDOWN_DELAY 2s + HTTP_SHUTDOWN_TIMEOUT 20s + margin. Then SIGKILL.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: booking-api}
+      containers:
+        - name: api
+          image: ticket-booking/booking
+          command: ["/app/api"]
+          ports:
+            - {name: http, containerPort: 8000}
+            - {name: admin, containerPort: 9095}
+          envFrom:
+            - configMapRef: {name: booking-config}
+            - secretRef: {name: booking-secrets}
+          env:
+            - name: DB_USER
+              valueFrom: {secretKeyRef: {name: booking-db, key: username}}
+            - name: DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: booking-db, key: password}}
+            - name: DATABASE_URL
+              value: postgres://$(DB_USER):$(DB_PASSWORD)@pg-rw.ticket-booking-data.svc.cluster.local:5432/booking?sslmode=require
+            - name: GOMEMLIMIT # soft limit for the Go GC = the container's memory limit
+              valueFrom: {resourceFieldRef: {resource: limits.memory}}
+          resources:
+            # No CPU limit: it only throttles a latency-sensitive process; the request reserves
+            # what it needs and HPA scales on it. Memory limit = request: no overcommit, no OOM surprises.
+            # 256Mi: each concurrent login/register hashes with argon2id (19 MiB), on top of ~40 MiB baseline.
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          startupProbe: # up to 30s to connect to the database; liveness waits until it passes
+            httpGet: {path: /healthz, port: admin}
+            periodSeconds: 1
+            failureThreshold: 30
+          livenessProbe: # "is the process stuck?" — never checks dependencies
+            httpGet: {path: /healthz, port: admin}
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe: # "should it get traffic?" — database reachable and schema migrated
+            httpGet: {path: /readyz, port: admin}
+            periodSeconds: 5
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              # Keep serving while the endpoint removal reaches every kube-proxy / load balancer;
+              # SIGTERM (graceful shutdown) only follows. A sleep action needs no shell in the image.
+              sleep: {seconds: 5}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: booking-api
+  labels: {app.kubernetes.io/name: booking-api}
+spec:
+  selector: {app.kubernetes.io/name: booking-api}
+  ports:
+    - {name: http, port: 8000, targetPort: http}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: booking-api
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: booking-api}
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: 70} # of the CPU request
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300 # flash sales come in waves: do not drop capacity between them
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: booking-api
+spec:
+  minAvailable: 1 # a node drain never takes the last API pod
+  selector:
+    matchLabels: {app.kubernetes.io/name: booking-api}

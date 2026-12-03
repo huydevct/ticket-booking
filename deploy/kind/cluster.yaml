@@ -1,0 +1,30 @@
+# Local cluster: make k8s-up (kind create cluster --config deploy/kind/cluster.yaml).
+# One control plane + two workers, so pod spreading, PodDisruptionBudgets and `kubectl drain`
+# behave as on a real cluster.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: ticket-booking
+networking:
+  # Calico instead of kind's default CNI (kindnet): kindnet enforces NetworkPolicy only between
+  # pods, so a default-deny egress policy still let pods reach the internet and the API server.
+  # Calico enforces it for every destination, like the CNIs of real clusters. `make k8s-up`
+  # installs it (deploy/kind/calico); nodes stay NotReady until then.
+  disableDefaultCNI: true
+  podSubnet: 10.244.0.0/16 # Calico's default 192.168.0.0/16 often collides with home/office LANs
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
+    # NodePort services (overlays/local) reachable from the host. kube-proxy answers on every
+    # node and load-balances over the ready pods — the same path a cloud load balancer takes,
+    # unlike `kubectl port-forward`, which pins one pod and breaks when it is replaced.
+    extraPortMappings:
+      - containerPort: 30080 # booking API
+        hostPort: 30080
+        listenAddress: 127.0.0.1
+      - containerPort: 30085 # realtime WebSocket
+        hostPort: 30085
+        listenAddress: 127.0.0.1
+  - role: worker
+    image: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
+  - role: worker
+    image: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0

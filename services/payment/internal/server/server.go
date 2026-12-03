@@ -19,6 +19,7 @@ import (
 	paymentv1 "github.com/huydevct/ticket-booking/gen/go/payment/v1"
 	"github.com/huydevct/ticket-booking/pkg/admin"
 	"github.com/huydevct/ticket-booking/pkg/grpcx"
+	"github.com/huydevct/ticket-booking/pkg/migrate"
 	"github.com/huydevct/ticket-booking/pkg/svcauth"
 	"github.com/huydevct/ticket-booking/services/payment/internal/adapter/bank"
 	"github.com/huydevct/ticket-booking/services/payment/internal/adapter/grpcapi"
@@ -26,6 +27,7 @@ import (
 	"github.com/huydevct/ticket-booking/services/payment/internal/app"
 	"github.com/huydevct/ticket-booking/services/payment/internal/config"
 	"github.com/huydevct/ticket-booking/services/payment/internal/resilience"
+	"github.com/huydevct/ticket-booking/services/payment/migrations"
 )
 
 // NewBank builds the bank client from configuration.
@@ -102,8 +104,12 @@ func New(d Deps) (*Server, error) {
 		reflection.Register(srv)
 	}
 
+	schemaReady, err := migrate.SchemaCheck(migrations.FS, d.Pool)
+	if err != nil {
+		return nil, err
+	}
 	return &Server{
 		GRPC: srv, Health: healthSrv, Service: svc, Bank: bankClient,
-		Admin: admin.Handler(d.Registry, d.Pool.Ping),
+		Admin: admin.Handler(d.Registry, schemaReady),
 	}, nil
 }

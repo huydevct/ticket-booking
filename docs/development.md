@@ -28,14 +28,18 @@ ticket-booking/
 ├── proto/                      # Protobuf contracts (payment/v1: payment.proto = gRPC, messages.proto = Kafka commands/events;
 │                               #   booking/v1/seat_events.proto = seat events for realtime)
 ├── gen/go/                     # module: Go code generated from proto/ (committed, do not edit)
-├── pkg/                        # module: shared infrastructure (logx, clock, svcauth, grpcx, tracing, admin, kafkax, outbox, testkit)
+├── pkg/                        # module: shared infrastructure (logx, clock, svcauth, grpcx, tracing, admin, migrate, kafkax, outbox, testkit)
 ├── buf.yaml, buf.gen.yaml      # buf lint/breaking rules, code generation
 ├── compose/postgres/initdb.d/  # SQL run on a fresh Postgres volume (creates the payment database)
 ├── compose/observability/      # Prometheus (scrape config, SLO rules + promtool tests), Tempo, Grafana (datasources, dashboards)
+├── Dockerfile, .dockerignore   # one image per service (all its commands), distroless nonroot
+├── Tiltfile                    # local Kubernetes dev loop (make tilt-up)
+├── deploy/                     # kind cluster + Calico, Helm values, Kustomize base/overlays/data, scripts (docs/kubernetes.md)
 ├── docs/                       # documentation + ADRs
 ├── loadtest/                   # k6 seat contention test (seed, script, verification)
 │   ├── sagachaos/              # module: chaos test of the checkout saga (make chaos-saga) + checkout latency (make checkout-latency)
-│   └── wsfanout/               # module: memory per WebSocket + fan-out latency (make ws-fanout)
+│   ├── wsfanout/               # module: memory per WebSocket + fan-out latency (make ws-fanout)
+│   └── rollout/                # module: zero-downtime rollout check on Kubernetes (make k8s-rollout-test)
 ├── compose.yaml                # local infrastructure
 ├── Makefile                    # all dev commands
 ├── .golangci.yml               # lint/format configuration
@@ -73,6 +77,13 @@ Run `make` (or `make help`) for the full list.
 | Performance | `bench [BENCH=<regex>] [COUNT=n]` | Go benchmarks of every module (`-short`: Docker tests are skipped) |
 | | `benchstat old=<f> new=<f>` | Compare two `make bench` outputs with significance testing |
 | | `checkout-latency [ARGS="…"]` | Sequential checkouts against real binaries: confirm → confirmed p50/p90/p99 + idle DB load (see below) |
+| Kubernetes | `k8s-tools` | Install kind, kubectl, tilt, helm (pinned) into `./bin` |
+| | `k8s-up` / `k8s-down` | Create (with Calico) / delete the kind cluster |
+| | `tilt-up` / `tilt-down` | Cluster + Tilt (UI :10350) / remove what Tilt deployed |
+| | `k8s-deploy` | Everything without Tilt: add-ons, data services, images, migrations, services |
+| | `k8s-addons`, `k8s-images`, `k8s-validate` | Helm add-ons / build + `kind load` the images / server-side dry run of every kustomization |
+| | `k8s-seed [SEATS=n]`, `k8s-psql [SERVICE=]` | Demo event in the cluster (empties booking tables) / psql into the cluster database |
+| | `k8s-netpol-check`, `k8s-rollout-test [ARGS=…]` | NetworkPolicy allow/deny matrix / dropped requests during a rolling update |
 | Cleanup | `clean` | Remove `coverage/`, `dist/` |
 
 `build`, `tidy`, `fmt`, `lint`, `test`, `test-unit` and `cover` loop over **every module** in `go.work`.
@@ -168,6 +179,15 @@ replace github.com/huydevct/ticket-booking/pkg => ../../pkg
 
 A service with its own database: add `CREATE DATABASE <name>;` to `compose/postgres/initdb.d/` and run `make db-create SERVICE=<name>`.
 
+Check it really builds outside the workspace — the Docker build does (`GOWORK=off`), and the workspace hides an untidy `go.mod`:
+`(cd services/<name> && GOWORK=off go mod tidy && GOWORK=off go build ./...)`. Do the same in every module after changing `pkg`'s
+dependencies.
+
+On Kubernetes: add the service to `IMAGES` in the Makefile and to the loop in the `Tiltfile`, a directory under `deploy/k8s/base/`
+(Deployment, Service, `<name>.env`, `migrate.yaml` if it has a database), its NetworkPolicy rules, a role + `Database` in
+`deploy/k8s/data/local/postgres.yaml`, and its Secrets in `overlays/local`. A database migration Job runs `/app/migrate` —
+copy `services/booking/cmd/migrate` and wire `migrate.SchemaCheck` into its readiness.
+
 ## Code style
 
 - Formatting: **gofumpt** + **goimports** (`make fmt`). Internal imports (`github.com/huydevct/ticket-booking/...`) go in their own group.
@@ -208,6 +228,7 @@ A service with its own database: add `CREATE DATABASE <name>;` to `compose/postg
 | Alert rules | `compose/observability/prometheus/tests/slo_test.yml` | Yes (`prom/prometheus` image) | `make rules-test`: burn-rate alerts page at 9 % errors, only ticket at 3 % slow requests, stay silent when healthy |
 | Benchmarks | `*_test.go` `Benchmark*` (httpapi, hub, feed) | No | `make bench` — [observability.md › Benchmarks](observability.md#benchmarks) |
 | Chaos | `loadtest/sagachaos` | Yes | Every real binary, payment killed mid-saga (see below) |
+| Kubernetes | `make k8s-validate`, `k8s-netpol-check`, `k8s-rollout-test`; `tilt ci` | kind | Manifests accepted by the API (Pod Security included), network isolation, zero-downtime rollouts ([kubernetes.md](kubernetes.md)) |
 | Load | `loadtest/` | Yes | k6: thousands of simultaneous buyers; correctness verified with SQL afterwards (see below) |
 
 - E2E packages install an in-memory span recorder as the global tracer provider **once** in `TestMain` (the OTel global delegates to the
@@ -337,6 +358,8 @@ Docs are organized **by topic**, not by phase. When code changes, update the mat
 | New Make target, tool or convention | `development.md` |
 | Changed setup/run steps | `getting-started.md`, `README.md` |
 | New metric, span, SLO, alert or dashboard panel | `observability.md` (+ `compose/observability/`) |
+| Manifest, image, probe, resource, network policy, Helm value | `kubernetes.md` (+ `deploy/`) |
+| Any step to install, deploy, operate or tear down infrastructure | `deployment.md` — the step-by-step runbook, with the plain commands and a check per step |
 | Architecture decision | New ADR + table in `architecture.md` |
 
-When a new topic appears, create a new file in `docs/` and link it from the table in `README.md` (expected: `deployment.md`, `ci-cd.md`, `operations.md`).
+When a new topic appears, create a new file in `docs/` and link it from the table in `README.md` (expected: `ci-cd.md`, `operations.md`).

@@ -1,0 +1,11 @@
+# Only what the Dockerfile copies: go.mod/go.sum and sources of pkg, gen/go and services.
+*
+!pkg/
+!gen/go/
+!services/
+services/*/.env
+services/*/.env.*
+**/*_test.go
+**/testdata/
+services/*/internal/e2e/
+services/*/internal/testutil/

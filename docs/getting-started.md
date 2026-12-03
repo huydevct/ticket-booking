@@ -75,6 +75,11 @@ The API alone is enough for everything except paying: confirm then returns `202`
 | ws://localhost:8085/v1/events/{id}/seats/live | Live seat map ([realtime.md](realtime.md#protocol)) |
 | http://localhost:9094/metrics | realtime metrics (connections, drops, fan-out delay) |
 
+### Everything on Kubernetes instead (optional)
+
+`make k8s-tools && make tilt-up` runs the whole system in a local kind cluster (http://localhost:30080/docs, Tilt UI
+http://localhost:10350). Step by step, checks and troubleshooting: [deployment.md › D](deployment.md#d-local-kubernetes-kind--tilt).
+
 ### Traces, metrics and dashboards (optional)
 
 ```bash

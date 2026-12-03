@@ -6,7 +6,7 @@
 >
 > Cách dùng: tick `[x]` khi xong. Mỗi phase chỉ coi là xong khi đạt **"Xong khi"** và tự trả lời được **"Tự hỏi"**. Mỗi quyết định kiến trúc quan trọng ghi 1 ADR trong `docs/adr/`.
 
-**Tiến độ:** Phase 0 ☑ · 1 ☑ · 2 ☑ · 3 ☑ · 4 ☑ · 5 ☑ · 6 ☑ · 7 ☐ · 8 ☐ · 9 ☐ · 10 ☐
+**Tiến độ:** Phase 0 ☑ · 1 ☑ · 2 ☑ · 3 ☑ · 4 ☑ · 5 ☑ · 6 ☑ · 7 ☑ · 8 ☐ · 9 ☐ · 10 ☐
 
 ---
 
@@ -512,21 +512,67 @@ make down       # tắt (giữ data) — `make nuke` để xoá luôn data
 
 ## Phase 7 — Docker & Kubernetes local (~1–2 tuần)
 
-- [ ] Dockerfile multi-stage, `CGO_ENABLED=0`, distroless/static, **nonroot**, read-only FS
-- [ ] Build bằng buildx cho `linux/amd64` (multi-arch arm64 là tuỳ chọn — có ích nếu sau này chuyển sang cloud ARM)
-- [ ] Cluster local bằng **kind** + **Tilt** (hoặc Skaffold)
-- [ ] Kustomize `base` + `overlays/local`
-- [ ] Probes, requests/limits, HPA, PDB, **NetworkPolicy**, securityContext
-- [ ] Migration chạy bằng Job
-- [ ] Graceful shutdown khớp `terminationGracePeriodSeconds` + `preStop`
-- [ ] Postgres bằng **CloudNativePG**, Redpanda bằng Helm chart/operator
-- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
+- [x] Dockerfile multi-stage, `CGO_ENABLED=0`, distroless/static, **nonroot**, read-only FS — một image/service chứa mọi command (`/app/api|worker|migrate|mockbank`), base image pin theo digest; realtime 24 MB, payment 79 MB, booking 82 MB — [ADR-0017](adr/0017-kubernetes-local-platform.md)
+- [x] Build bằng buildx cho `linux/amd64` (`make k8s-images`); Dockerfile cross-compile từ `$BUILDPLATFORM` nên `--platform linux/arm64` build được không cần QEMU
+- [x] Cluster local bằng **kind** (3 node, **Calico** — kindnet để lọt egress) + **Tilt** (`make tilt-up`; `make k8s-deploy` làm y hệt không cần Tilt)
+- [x] Kustomize `base` + `overlays/local` (+ `data/local` cho dịch vụ dữ liệu); `configMapGenerator` → đổi config là pod tự roll
+- [x] Probes (startup/liveness `/healthz`, readiness `/readyz` **gắn với schema**), requests/limits (không limit CPU, `GOMEMLIMIT` từ memory limit), HPA (booking-api CPU, realtime memory+CPU), PDB, **NetworkPolicy** default-deny ingress+egress (`make k8s-netpol-check` 13/13), securityContext + Pod Security `restricted`
+- [x] Migration chạy bằng Job (`/app/migrate`: goose + advisory lock, chờ DB); pod mới không Ready tới khi schema đủ version
+- [x] Graceful shutdown khớp `terminationGracePeriodSeconds` + `preStop` (`sleep` native 5s → `Connection: close` 2s → `Shutdown` 20s ≤ 30s); gRPC qua headless Service + round_robin
+- [x] Postgres bằng **CloudNativePG** (operator 1.30, role + database riêng mỗi service, TLS), Redpanda bằng Helm chart 26.3.1
+- [x] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase — mới: [`docs/kubernetes.md`](kubernetes.md) (thiết kế), [`docs/deployment.md`](deployment.md) (runbook từng bước, gồm cả compose và observability)
 
-**Xong khi:** `tilt up` dựng toàn bộ hệ thống trong kind, rolling update không rớt request.
+**Xong khi:** `tilt up` dựng toàn bộ hệ thống trong kind, rolling update không rớt request. ✅ (kèm một điểm mở — xem dưới)
+- `tilt ci` từ cluster trống tới mọi workload healthy: **3 phút 33 giây** (operator, Redpanda, PostgreSQL, 3 image, 2 migration,
+  6 Deployment). Smoke test qua NodePort 30080: đăng ký → đặt vé → confirm → Kafka → payment → mockbank → `confirmed`.
+- `make k8s-rollout-test` (20 client keep-alive ~2 000 req/s, tắt retry tự động của Go để không che lỗi):
+  không preStop → **38 và 23** request lỗi mỗi lần rollout (`connection reset`, `EOF`); preStop + `Connection: close` → **0 lỗi do
+  shutdown** qua 20+ lần chạy. Còn timeout 2s hiếm (~1/40 000, khoảng nửa số lần chạy) đúng lúc rollout kết thúc — đã loại trừ
+  NetworkPolicy, conntrack, pool DB lạnh; nguyên nhân chưa rõ, đo lại trên cluster thật ở Phase 9
+  ([kubernetes.md › Zero-downtime rollouts](kubernetes.md#zero-downtime-rollouts--measured)).
 
 **Tự hỏi:**
-- Liveness khác readiness? Vì sao liveness không nên check DB?
-- Vì sao pod nhận SIGTERM nhưng vẫn nhận traffic vài giây?
+- **Liveness khác readiness? Vì sao liveness không nên check DB?**
+
+  > Hai probe trả lời hai câu hỏi khác nhau và kubelet phản ứng khác nhau:
+  >
+  > | | Câu hỏi | Fail thì |
+  > |---|---|---|
+  > | **liveness** | "Process có bị treo không, khởi động lại có giúp gì không?" | kubelet **giết container** và khởi động lại |
+  > | **readiness** | "Lúc này có nên gửi traffic vào không?" | pod bị **rút khỏi endpoints** của Service, không bị giết |
+  > | startup | "Đã khởi động xong chưa?" | chặn liveness tới khi pass (app khởi động chậm không bị giết oan) |
+  >
+  > Liveness check DB thì một sự cố DB (hay chỉ một lần failover 10 giây) làm **mọi** pod fail liveness cùng lúc → kubelet restart tất
+  > cả → pod mới khởi động lại vẫn không thấy DB → restart tiếp (CrashLoopBackOff với back-off tới 5 phút). Khi DB trở lại, hệ thống vẫn
+  > đang nằm trong back-off — sự cố 10 giây thành sự cố vài phút, và mất luôn những gì không phụ thuộc DB (ví dụ realtime phục vụ
+  > WebSocket, health endpoint, metrics để debug). Restart không chữa được DB hỏng; nó chỉ nhân sự cố lên. Đó là cascading failure.
+  >
+  > Vì thế ở đây: liveness = `/healthz` chỉ trả 204 nếu goroutine HTTP còn chạy (process không deadlock); readiness = `/readyz` kiểm
+  > tra DB **và schema**, Kafka, Valkey (khi là dependency cứng) — DB chết thì pod thôi nhận traffic nhưng vẫn sống, DB trở lại là
+  > Ready ngay. Readiness còn dùng cho shutdown (`/readyz` 503 khi đang tắt) và cho rollout (pod mới không Ready tới khi migration
+  > chạy xong). Một lưu ý ngược lại: readiness phụ thuộc DB nghĩa là DB chết thì *mọi* pod unready → Service không còn endpoint →
+  > client nhận connection refused thay vì 503 có nội dung. Chấp nhận được ở đây; nơi nào cần trả lỗi đẹp (ví dụ trang bảo trì) thì
+  > để readiness chỉ kiểm tra thứ của riêng pod.
+
+- **Vì sao pod nhận SIGTERM nhưng vẫn nhận traffic vài giây?**
+
+  > Vì xoá một pod là **hai việc song song, không có thứ tự**:
+  > 1. kubelet trên node chạy `preStop` rồi gửi SIGTERM cho container;
+  > 2. EndpointSlice controller gỡ pod khỏi endpoints của Service → **mỗi** kube-proxy trên **mỗi** node nhận thay đổi qua watch rồi viết
+  >    lại iptables/IPVS; ingress controller, load balancer của cloud, CoreDNS (headless)… cũng cập nhật theo nhịp riêng của chúng.
+  >
+  > Việc (2) mất từ vài trăm ms tới vài giây (cluster lớn, kube-proxy bận, LB ngoài cluster còn lâu hơn). Trong khoảng đó các node khác
+  > vẫn gửi kết nối **mới** tới pod đã nhận SIGTERM. Nếu app đóng listener ngay khi nhận SIGTERM → `connection refused`/reset. Ngoài
+  > ra kết nối keep-alive **đã có** không bị kube-proxy cân bằng lại: client vẫn dùng chúng tới khi chúng bị đóng.
+  >
+  > Cách xử lý ở đây (đo được: 38/23 lỗi → 0):
+  > - `preStop: sleep 5s` — trì hoãn SIGTERM để việc (2) kịp lan ra mọi nơi; app vẫn phục vụ bình thường.
+  > - Sau SIGTERM, booking-api giữ `HTTP_SHUTDOWN_DELAY` 2s, `/readyz` trả 503 và **mọi response kèm `Connection: close`** — client đang
+  >   giữ kết nối keep-alive tự đóng và mở kết nối mới tới pod khác (nếu để `Shutdown` đóng kết nối rảnh từ phía server thì client nào
+  >   vừa gửi request trên đó sẽ nhận `EOF`).
+  > - `Shutdown` chờ request đang chạy (tối đa 20s), rồi thoát.
+  > - `terminationGracePeriodSeconds: 30` ≥ 5 + 2 + 20, nếu không kubelet SIGKILL giữa chừng.
+  > - gRPC: `GracefulStop` gửi GOAWAY, client chuyển sang pod khác; WebSocket: close 1001, client nối lại replica khác.
 
 ---
 

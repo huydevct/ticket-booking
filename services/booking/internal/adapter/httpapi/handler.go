@@ -95,6 +95,7 @@ func New(o Options) http.Handler {
 	}
 	root = traceRequests(root)
 	root = requestID(root)
+	root = o.Readiness.closeConnectionsWhenDraining(root)
 	return root
 }
 
@@ -125,6 +126,20 @@ type Readiness struct {
 // NewReadiness returns a Readiness that runs check (e.g. a database ping) on every probe.
 func NewReadiness(check func(ctx context.Context) error, logger *slog.Logger) *Readiness {
 	return &Readiness{check: check, logger: logger}
+}
+
+// closeConnectionsWhenDraining answers with "Connection: close" once shutdown has started, so
+// clients close their kept-alive connections themselves and open new ones — through the load
+// balancer, to another instance. Without it, http.Server.Shutdown closes idle connections from
+// the server side, and a client that sends a request on one at that moment gets EOF or a reset
+// (measured: ~1 failed request per rollout, see docs/kubernetes.md › Zero-downtime rollouts).
+func (rd *Readiness) closeConnectionsWhenDraining(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rd.shuttingDown.Load() {
+			w.Header().Set("Connection", "close")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // SetShuttingDown marks the instance as not ready.

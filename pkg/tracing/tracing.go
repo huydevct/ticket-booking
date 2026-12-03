@@ -61,8 +61,17 @@ func Exporting() bool {
 	return os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" || os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") != ""
 }
 
-// version is the VCS revision the binary was built from ("dev" for go run without VCS info).
+// Version is set at link time by image builds, where the source has no .git directory:
+//
+//	go build -ldflags "-X github.com/huydevct/ticket-booking/pkg/tracing.Version=$(git rev-parse --short=12 HEAD)"
+var Version string
+
+// version is Version, else the VCS revision the binary was built from ("dev" for go run without
+// VCS info). It becomes the service.version attribute of every span.
 func version() string {
+	if Version != "" {
+		return Version
+	}
 	if bi, ok := debug.ReadBuildInfo(); ok {
 		for _, s := range bi.Settings {
 			if s.Key == "vcs.revision" && len(s.Value) >= 12 {
