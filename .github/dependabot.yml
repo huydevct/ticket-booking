@@ -1,0 +1,23 @@
+# Keeps pinned dependencies moving: actions are pinned by commit SHA (ci.yml, release.yml), so without
+# this they would never be updated. Dependabot rewrites the SHA and the "# vX.Y.Z" comment together.
+# Every update arrives as a PR and goes through CI like any other change.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: gomod
+    directories: ["/pkg", "/gen/go", "/services/*", "/loadtest/*"]
+    schedule:
+      interval: weekly
+    groups:
+      go:
+        patterns: ["*"]
+  - package-ecosystem: docker # base images in the Dockerfile (pinned by digest)
+    directory: /
+    schedule:
+      interval: weekly

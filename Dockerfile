@@ -27,15 +27,14 @@ COPY pkg/go.mod pkg/go.sum pkg/
 COPY gen/go/go.mod gen/go/go.sum gen/go/
 COPY services/${SERVICE}/go.mod services/${SERVICE}/go.sum services/${SERVICE}/
 RUN --mount=type=cache,target=/go/pkg/mod \
-    cd services/${SERVICE} && go mod download
+    go -C services/${SERVICE} mod download
 
 COPY pkg/ pkg/
 COPY gen/go/ gen/go/
 COPY services/${SERVICE}/ services/${SERVICE}/
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    cd services/${SERVICE} && \
-    GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
+    GOOS=${TARGETOS} GOARCH=${TARGETARCH} go -C services/${SERVICE} build \
       -ldflags="-s -w -X github.com/huydevct/ticket-booking/pkg/tracing.Version=${VERSION}" \
       -o /out/ ./cmd/...
 

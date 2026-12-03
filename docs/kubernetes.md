@@ -37,11 +37,12 @@ deploy/
     │   ├── payment/              api.yaml (+ headless Service), worker.yaml, migrate.yaml, mockbank.yaml, payment.env
     │   └── realtime/             realtime.yaml (Deployment, Service, HPA, PDB), realtime.env
     ├── overlays/local/           base + dev Secrets, NodePorts, image tag, LOG_LEVEL=debug
+    ├── overlays/prod/            image references (tag + digest) written by the release pipeline; completed in Phase 9
     └── data/local/               namespace, CloudNativePG Cluster + Database, Valkey, NetworkPolicies
 ```
 
 Kustomize (built into `kubectl`): the **base** describes what every environment shares; an **overlay** adds what only one environment
-has. `kubectl kustomize deploy/k8s/overlays/local` prints the final YAML. Phase 9 adds `overlays/prod`.
+has. `kubectl kustomize deploy/k8s/overlays/local` prints the final YAML. `overlays/prod` holds the image references the release pipeline writes ([ci-cd.md](ci-cd.md)); Phase 9 completes it.
 
 `*.env` files become ConfigMaps through `configMapGenerator`. The generated name carries a hash of the content
 (`booking-config-7f9c…`), so changing a value changes the pod template and **rolls the pods** — a plain ConfigMap would be ignored by
@@ -219,4 +220,4 @@ to all workloads healthy (add-ons included), ~1 min for later runs.
   Prometheus, and set no `OTEL_EXPORTER_OTLP_ENDPOINT`.
 - argon2id memory per login is not bounded (see Workloads).
 - Images are built for `linux/amd64` only by default; `docker buildx build --platform linux/arm64` works (cross-compiled) but no
-  multi-arch manifest is pushed (Phase 8: registry).
+  multi-arch manifest is pushed (release builds `linux/amd64` only).

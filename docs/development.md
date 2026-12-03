@@ -32,6 +32,7 @@ ticket-booking/
 ├── buf.yaml, buf.gen.yaml      # buf lint/breaking rules, code generation
 ├── compose/postgres/initdb.d/  # SQL run on a fresh Postgres volume (creates the payment database)
 ├── compose/observability/      # Prometheus (scrape config, SLO rules + promtool tests), Tempo, Grafana (datasources, dashboards)
+├── .github/                    # workflows (ci.yml, release.yml), scripts (change detection), setup (ruleset, github-setup.sh), dependabot
 ├── Dockerfile, .dockerignore   # one image per service (all its commands), distroless nonroot
 ├── Tiltfile                    # local Kubernetes dev loop (make tilt-up)
 ├── deploy/                     # kind cluster + Calico, Helm values, Kustomize base/overlays/data, scripts (docs/kubernetes.md)
@@ -77,6 +78,12 @@ Run `make` (or `make help`) for the full list.
 | Performance | `bench [BENCH=<regex>] [COUNT=n]` | Go benchmarks of every module (`-short`: Docker tests are skipped) |
 | | `benchstat old=<f> new=<f>` | Compare two `make bench` outputs with significance testing |
 | | `checkout-latency [ARGS="…"]` | Sequential checkouts against real binaries: confirm → confirmed p50/p90/p99 + idle DB load (see below) |
+| CI | `ci` | Everything a pull request runs (lint, mod-check, vuln, cover, proto-check, lint-docker, lint-k8s, lint-actions, images, scan) |
+| | `ci-tools` | Install govulncheck, actionlint, hadolint, kubeconform, kustomize, trivy |
+| | `vuln`, `mod-check` | govulncheck / `go mod tidy -diff`, per module, outside the workspace (`GOWORK=off`, as the image is built) |
+| | `proto-check`, `proto-breaking against=<ref>` | buf lint + generated code up to date / breaking changes vs a git ref |
+| | `lint-docker`, `lint-k8s`, `lint-actions` | hadolint / kustomize + kubeconform on every kustomization / actionlint |
+| | `images`, `scan` | Build the images (`IMAGES=`, `IMAGE_TAG=`) / Trivy them |
 | Kubernetes | `k8s-tools` | Install kind, kubectl, tilt, helm (pinned) into `./bin` |
 | | `k8s-up` / `k8s-down` | Create (with Calico) / delete the kind cluster |
 | | `tilt-up` / `tilt-down` | Cluster + Tilt (UI :10350) / remove what Tilt deployed |
@@ -97,8 +104,11 @@ Run `make` (or `make help`) for the full list.
 | sqlc | v1.31.1 | Generating type-safe Go code from SQL |
 | buf | v1.75.0 | Protobuf lint, breaking-change detection, code generation |
 | protoc-gen-go / protoc-gen-go-grpc | v1.36.12 / v1.6.2 | buf plugins (run locally from `./bin`, no remote plugins) |
+| govulncheck | v1.10.0 | Known vulnerabilities reachable from our code (`make vuln`) |
+| hadolint, kubeconform, kustomize, actionlint | v2.15.1, v0.8.0, v5.8.3, v1.7.12 | Dockerfile, manifests, workflows (`make lint-docker lint-k8s lint-actions`) |
+| trivy | 0.77.0 | Image vulnerability scan (`make scan`) |
 
-Versions are pinned in the `Makefile`. To upgrade, change the `*_VERSION` variable and run `make tools` — the tool reinstalls automatically thanks to the `bin/.<tool>-<version>` stamp file.
+Versions are pinned in the `Makefile`. `make ci-tools` installs the CI ones (CI uses the same). To upgrade, change the `*_VERSION` variable and run `make tools` — the tool reinstalls automatically thanks to the `bin/.<tool>-<version>` stamp file.
 
 Key libraries of the booking service: `pgx/v5` (Postgres driver), `go-redis/v9` (Valkey), `golang-jwt/jwt/v5`, `x/crypto/argon2`, `google/uuid` (UUIDv7), `caarlos0/env` (config), `testcontainers-go` and `kin-openapi` (tests only). Load tests use k6 in Docker (`grafana/k6`).
 The payment service adds `google.golang.org/grpc`, `google.golang.org/protobuf` and `prometheus/client_golang`; `go.uber.org/goleak` checks tests leak no goroutines.
@@ -159,6 +169,18 @@ Two ways to consume, pick by intent:
 ## Repository security
 
 GitHub **secret scanning** and **push protection** are enabled (Settings → Code security): a push containing a recognised secret (API key, token, …) is rejected before it reaches the repository. This is a safety net, not a substitute for discipline — real secrets live only in git-ignored `.env` files (see [configuration.md](configuration.md)). If a push is blocked, remove the secret from the commit (amend/rebase) instead of bypassing the block, and rotate the secret if it was ever pushed.
+
+## Continuous integration
+
+Every pull request and every push to main runs `.github/workflows/ci.yml`; a release happens only after it passes on main. Depending
+on how main is protected ([ci-cd.md › Two ways to protect main](ci-cd.md#two-ways-to-protect-main)) you push straight to main
+(`MODE=direct`, default) or merge pull requests that require the `ci-ok` check (`MODE=pr`). All steps are Make targets, so:
+
+- before pushing: `make check` (fast), or `make ci` when you touched the Dockerfile, manifests, workflows or dependencies;
+- a single module as CI checks it: `make lint mod-check cover vuln MODULES=services/booking`;
+- what CI will select for your branch: `.github/scripts/changes.sh main`.
+
+Details: [ci-cd.md](ci-cd.md); setup and releases: [deployment.md › H](deployment.md#h-cicd-github-actions).
 
 ## Adding a new module / service
 
@@ -359,7 +381,8 @@ Docs are organized **by topic**, not by phase. When code changes, update the mat
 | Changed setup/run steps | `getting-started.md`, `README.md` |
 | New metric, span, SLO, alert or dashboard panel | `observability.md` (+ `compose/observability/`) |
 | Manifest, image, probe, resource, network policy, Helm value | `kubernetes.md` (+ `deploy/`) |
+| Workflow, CI check, scanner policy, release step | `ci-cd.md` (+ `.github/`), and the steps in `deployment.md` › H |
 | Any step to install, deploy, operate or tear down infrastructure | `deployment.md` — the step-by-step runbook, with the plain commands and a check per step |
 | Architecture decision | New ADR + table in `architecture.md` |
 
-When a new topic appears, create a new file in `docs/` and link it from the table in `README.md` (expected: `ci-cd.md`, `operations.md`).
+When a new topic appears, create a new file in `docs/` and link it from the table in `README.md` (expected: `operations.md`).

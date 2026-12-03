@@ -6,7 +6,7 @@
 >
 > Cách dùng: tick `[x]` khi xong. Mỗi phase chỉ coi là xong khi đạt **"Xong khi"** và tự trả lời được **"Tự hỏi"**. Mỗi quyết định kiến trúc quan trọng ghi 1 ADR trong `docs/adr/`.
 
-**Tiến độ:** Phase 0 ☑ · 1 ☑ · 2 ☑ · 3 ☑ · 4 ☑ · 5 ☑ · 6 ☑ · 7 ☑ · 8 ☐ · 9 ☐ · 10 ☐
+**Tiến độ:** Phase 0 ☑ · 1 ☑ · 2 ☑ · 3 ☑ · 4 ☑ · 5 ☑ · 6 ☑ · 7 ☑ · 8 ◐ · 9 ☐ · 10 ☐
 
 ---
 
@@ -578,34 +578,74 @@ make down       # tắt (giữ data) — `make nuke` để xoá luôn data
 
 ## Phase 8 — CI với GitHub Actions (~1 tuần)
 
+Mọi bước gọi `make` (tool pin trong `./bin`) → `make ci` ở local = đúng những gì PR chạy. Thiết kế: [`docs/ci-cd.md`](ci-cd.md),
+quyết định: [ADR-0018](adr/0018-ci-cd-supply-chain.md), các bước làm lại: [`docs/deployment.md` › H](deployment.md#h-cicd-github-actions).
+
 **`ci.yml` — Pull Request**
-- [ ] Path filter: chỉ chạy job cho service thay đổi
-- [ ] `golangci-lint`
-- [ ] `go test -race -coverprofile`
-- [ ] `govulncheck`
-- [ ] `buf lint` + `buf breaking` so với `main`
-- [ ] `hadolint` + `kubeconform`
-- [ ] Build image (không push) + **Trivy** scan
+- [x] Path filter: chỉ chạy job cho service thay đổi — `.github/scripts/changes.sh` (script trong repo, không dùng action bên thứ ba), tự thêm module **phụ thuộc** (đổi `pkg` → test lại mọi service); đổi Makefile/workflow/go.work → chạy tất cả
+- [x] `golangci-lint` (+ `mod-check`: `go.mod` phải tidy khi build ngoài workspace)
+- [x] `go test -race -coverprofile` (artifact `coverage-<module>`; integration/e2e dùng testcontainers trên runner)
+- [x] `govulncheck` — chạy với `GOWORK=off` (kiểm tra đúng phiên bản được ship; ở chế độ workspace nó **bỏ sót** lỗ hổng — tìm ra khi test cổng)
+- [x] `buf lint` + `buf breaking` so với `main` (+ code sinh trong `gen/go` phải khớp)
+- [x] `hadolint` + `kubeconform` (`-strict`, mọi kustomization, kèm schema CRD CloudNativePG; + actionlint/shellcheck cho chính workflow)
+- [x] Build image (không push) + **Trivy** scan (chặn HIGH/CRITICAL đã có bản vá)
 
 **`release.yml` — merge vào `main`**
-- [ ] Build image `linux/amd64`, push GHCR, tag = **git SHA**
-- [ ] SBOM (syft)
-- [ ] Ký image bằng **cosign keyless** (GitHub OIDC)
-- [ ] Cập nhật image tag trong `deploy/k8s/overlays/prod` và commit
+- [x] Build image `linux/amd64`, push GHCR, tag = **git SHA** — chạy sau khi `ci` xanh trên chính commit đó (`workflow_run`); chỉ service thay đổi **so với commit production đang chạy** (lần release bị huỷ/chưa duyệt được gom vào lần sau)
+- [x] SBOM (syft, SPDX) — gắn vào image dưới dạng attestation đã ký
+- [x] Ký image bằng **cosign keyless** (GitHub OIDC), ký theo digest
+- [x] Cập nhật image tag trong `deploy/k8s/overlays/prod` và commit — `kustomize edit set image` (tag + digest), sau `cosign verify`, qua environment `prod`, bằng deploy key; không bao giờ promote lùi
 
 **Hygiene**
-- [ ] `permissions:` tối thiểu cho từng workflow
-- [ ] Pin action theo commit SHA
-- [ ] Cache Go modules / build cache
-- [ ] Branch protection: bắt buộc CI xanh mới merge
-- [ ] GitHub Environment `prod` có required reviewer
-- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
+- [x] `permissions:` tối thiểu cho từng workflow (`{}` ở đầu file, từng job xin riêng)
+- [x] Pin action theo commit SHA (+ Dependabot cập nhật hàng tuần)
+- [x] Cache Go modules / build cache (+ `./bin`, layer Docker `type=gha`, DB Trivy)
+- [ ] Branch protection: bắt buộc CI xanh mới merge — **đã chuẩn bị**, cần chạy `.github/setup/github-setup.sh` trên GitHub. Hai chế độ: `MODE=direct` (mặc định — vẫn push thẳng vào `main`, CI chạy mỗi lần push, **chỉ commit có CI xanh mới được release**) hoặc `MODE=pr` (bắt buộc PR + `ci-ok`) — [ci-cd.md › Two ways to protect main](ci-cd.md#two-ways-to-protect-main)
+- [ ] GitHub Environment `prod` có required reviewer — **đã chuẩn bị** trong cùng script
+- [x] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase — mới: [`docs/ci-cd.md`](ci-cd.md), runbook phần H
 
-**Xong khi:** PR đỏ khi lint/test/vuln fail; merge vào main tự tạo image đã ký.
+**Xong khi:** PR đỏ khi lint/test/vuln fail; merge vào main tự tạo image đã ký. ⏳ Kiểm chứng ở local, chờ chạy lần đầu trên GitHub.
+- Local: `make ci` xanh từ đầu đến cuối. Từng cổng được cố tình làm hỏng trong worktree tạm và đều đỏ: lint, test, govulncheck
+  (GO-2021-0113), mod-check, buf breaking, Trivy (`alpine:3.10` → CRITICAL), kubeconform (`readinesProbe`, CRD sai kiểu).
+- Logic release mô phỏng trong worktree: không đổi → không build; release bị huỷ → lần sau gom lại; đổi `pkg` → cả 3 service;
+  lần chạy cũ không ghi đè prod mới hơn.
+- Còn lại (cần GitHub): push, chạy `github-setup.sh`, release đầu tiên, PR thử đỏ — [deployment.md › H1](deployment.md#h1-one-time-setup).
 
 **Tự hỏi:**
-- Vì sao CI không giữ kubeconfig (push vs pull GitOps)?
-- Vì sao không dùng tag `latest`?
+- **Vì sao CI không giữ kubeconfig (push vs pull GitOps)?**
+
+  > **Push** (CI chạy `kubectl apply`) nghĩa là CI phải giữ credential có quyền ghi vào cluster. Khi đó mọi thứ chạy trong CI đều có
+  > thể dùng credential đó: mọi action bên thứ ba (chỉ cần một action bị chiếm tag, như vụ `tj-actions/changed-files` năm 2025), mọi
+  > dependency được tải trong lúc build, mọi người sửa được workflow. Lộ CI = lộ cluster. Cluster còn phải mở API server ra internet cho
+  > runner của GitHub gọi vào — với cluster ở nhà (Phase 9) là điều không muốn.
+  >
+  > **Pull** (GitOps): CI chỉ ghi *trạng thái mong muốn* vào git (`overlays/prod`: image nào, digest nào). Một agent **trong** cluster
+  > (Argo CD) kéo repo về và tự áp dụng. Credential của cluster không bao giờ rời cluster; agent chỉ cần quyền *đọc* repo; API server
+  > không cần mở ra ngoài.
+  >
+  > Lợi ích kèm theo:
+  > - git là nguồn sự thật: `git log deploy/k8s/overlays/prod` là lịch sử deploy, rollback = `git revert`;
+  > - agent liên tục so cluster với git, nên ai `kubectl edit` tay sẽ bị phát hiện (drift) và đưa về đúng;
+  > - quyền deploy = quyền merge vào `main` (có review, có CI xanh).
+  >
+  > Ở đây còn thêm một lớp: commit promote chỉ được ghi sau khi `cosign verify` xác nhận image do đúng workflow này ký, và sau khi người
+  > duyệt bấm approve environment `prod`.
+
+- **Vì sao không dùng tag `latest`?**
+
+  > `latest` không phải "bản mới nhất". Nó chỉ là tên mặc định khi không ghi tag, và có thể trỏ sang image khác bất cứ lúc nào. Hậu quả:
+  > - **Không biết đang chạy gì.** Hai pod cùng `image: x:latest` có thể chạy hai bản khác nhau (node A pull hôm qua, node B pull hôm
+  >   nay). Không truy được về commit nào, nên không debug, không đối chiếu được.
+  > - **Không có deploy.** Đổi nội dung `latest` không làm thay đổi manifest, nên Kubernetes không rollout và Argo CD không thấy khác biệt.
+  >   Phải restart tay mới chạy bản mới.
+  > - **Không rollback được.** "Bản trước" của `latest` không còn tên để quay về.
+  > - **Không bảo mật.** Ai push được vào registry là thay được code đang chạy mà không để lại dấu vết trong git. Chữ ký gắn với
+  >   digest, không gắn với cái tên có thể dời đi.
+  > - `imagePullPolicy` mặc định là `Always` với `latest`: mỗi lần pod khởi động đều phụ thuộc registry.
+  >
+  > Ở đây: tag = **git SHA đầy đủ** (người đọc biết commit nào) và manifest ghi thêm **digest** (`…:<sha>@sha256:…`). Digest là
+  > hash nội dung, nên không ai đổi được bytes mà giữ nguyên digest. Cluster kéo theo digest; chữ ký cosign cũng ký theo digest. Base
+  > image trong Dockerfile cũng pin theo digest vì cùng lý do.
 
 ---
 

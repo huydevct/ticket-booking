@@ -215,6 +215,15 @@ Makefile variables: `KIND_CLUSTER` (`ticket-booking`), `IMAGE_TAG` (`dev`), `SEA
 (`KIND_VERSION`, `KUBECTL_VERSION`, `TILT_VERSION`, `HELM_VERSION`, `*_CHART_VERSION`). Image build arguments: `SERVICE`
 (`booking`, `payment`, `realtime`), `VERSION` (git SHA → `service.version`).
 
+## CI
+
+Makefile variables for the CI targets: `MODULES=<dir>` (limit Go targets to one module), `IMAGES=<svc …>` and `IMAGE_TAG`
+(`images`, `scan`), `TRIVY_SEVERITY` (`HIGH,CRITICAL`), `against=<git ref>` (`proto-breaking`). Versions: `GOVULNCHECK_VERSION`,
+`ACTIONLINT_VERSION`, `HADOLINT_VERSION`, `KUBECONFORM_VERSION`, `KUSTOMIZE_VERSION`, `TRIVY_VERSION`.
+
+GitHub (not in git; applied by `.github/setup/github-setup.sh`): environment `prod` with secret `DEPLOY_KEY`. Workflows use no other
+secret — registry login and signing use the job's own `GITHUB_TOKEN` and OIDC token.
+
 ## Ports
 
 | Port | Process |

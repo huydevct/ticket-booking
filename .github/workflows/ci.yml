@@ -1,0 +1,212 @@
+# Pull request checks. Every step calls a Make target, so `make ci` reproduces this run locally
+# with the same tool versions. Design and setup: docs/ci-cd.md, docs/deployment.md › H.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main] # the gate for direct pushes, the trigger of release.yml, and caches for PRs
+  workflow_dispatch:
+
+# Nothing by default; each job asks for what it needs.
+permissions: {}
+
+concurrency:
+  # One run per PR/branch; a new push cancels the outdated run.
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Turn off the Go toolchain download: the version comes from go.work through setup-go.
+  GOTOOLCHAIN: local
+
+jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read # to find the last green run on main
+    outputs:
+      modules: ${{ steps.changes.outputs.modules }}
+      services: ${{ steps.changes.outputs.services }}
+      proto: ${{ steps.changes.outputs.proto }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the diff needs the history back to the merge base
+          persist-credentials: false
+      - id: base
+        # Pull request: everything since the branch left main.
+        # Push to main: everything since the last commit on main whose CI passed — not since the
+        # previous push. Otherwise, after a red push (direct pushes are allowed), a later push touching
+        # another module would test only that module, pass, and release the still-broken one.
+        # No green run yet, or a manual run: no base → everything.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) base="origin/${BASE_REF}" ;;
+            push) base=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
+                          --jq '.workflow_runs[0].head_sha // empty') ;;
+            *) base= ;;
+          esac
+          echo "base: ${base:-none}"
+          echo "ref=$base" >>"$GITHUB_OUTPUT"
+      - id: changes
+        env:
+          BASE: ${{ steps.base.outputs.ref }}
+        run: .github/scripts/changes.sh "$BASE"
+
+  static:
+    name: static (hadolint, kubeconform, actionlint)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bin
+          key: bin-static-${{ runner.os }}-${{ hashFiles('Makefile') }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+          cache: false # only installs actionlint
+      - run: make lint-docker
+      - run: make lint-k8s
+      - run: make lint-actions
+
+  go:
+    name: go (${{ matrix.module }})
+    needs: changes
+    if: needs.changes.outputs.modules != '[]'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false # see every failing module, not just the first
+      matrix:
+        module: ${{ fromJSON(needs.changes.outputs.modules) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+          # Module + build cache, keyed on every go.sum (restored on PRs, saved on main).
+          cache-dependency-path: '**/go.sum'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            bin
+            ~/.cache/golangci-lint
+          key: bin-go-${{ runner.os }}-${{ hashFiles('Makefile') }}
+      - name: golangci-lint
+        run: make lint MODULES=${{ matrix.module }}
+      - name: go.mod tidy (as built, without the workspace)
+        run: make mod-check MODULES=${{ matrix.module }}
+      - name: go test -race -coverprofile
+        # Integration and e2e tests start PostgreSQL/Valkey/Redpanda with testcontainers
+        # (Docker is preinstalled on the runner).
+        run: make cover MODULES=${{ matrix.module }}
+      - name: govulncheck
+        run: make vuln MODULES=${{ matrix.module }}
+      - name: coverage artifact name
+        id: name
+        env:
+          MODULE: ${{ matrix.module }}
+        run: echo "name=coverage-${MODULE//\//-}" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: coverage/
+          retention-days: 14
+
+  proto:
+    name: proto (buf lint, breaking, generated code)
+    needs: changes
+    if: needs.changes.outputs.proto == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # buf breaking compares with main from the git history
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+          cache: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bin
+          key: bin-proto-${{ runner.os }}-${{ hashFiles('Makefile') }}
+      - run: make proto-check
+      - run: make proto-breaking against=origin/main
+
+  image:
+    name: image (${{ matrix.service }})
+    needs: changes
+    if: needs.changes.outputs.services != '[]'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.changes.outputs.services) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: build (not pushed)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          build-args: |
+            SERVICE=${{ matrix.service }}
+            VERSION=${{ github.sha }}
+          tags: ticket-booking/${{ matrix.service }}:ci
+          load: true # into the runner's Docker, for Trivy
+          push: false
+          # Layer cache in the GitHub Actions cache, one scope per service.
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,scope=${{ matrix.service }},mode=max
+      - id: today
+        run: echo "date=$(date -u +%F)" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            bin
+            ~/.cache/trivy
+          # The vulnerability DB is updated several times a day: one cache entry per day (the first
+          # run of the day downloads it), yesterday's as a fallback.
+          key: trivy-${{ runner.os }}-${{ hashFiles('Makefile') }}-${{ steps.today.outputs.date }}
+          restore-keys: trivy-${{ runner.os }}-${{ hashFiles('Makefile') }}-
+      - name: trivy
+        run: make scan IMAGES=${{ matrix.service }} IMAGE_TAG=ci
+
+  # The one check branch protection requires. Matrix jobs are named after their (dynamic) entries
+  # and skipped jobs never report, so requiring them directly would block PRs that skip them.
+  ci-ok:
+    name: ci-ok
+    needs: [changes, static, go, proto, image]
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "needs: $RESULTS"
+          for r in $RESULTS; do
+            case "$r" in success | skipped) ;; *) echo "::error::a required job ended with: $r"; exit 1 ;; esac
+          done

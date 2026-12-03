@@ -3,7 +3,7 @@
 # connection, and compares the result with what the policies should allow. Exit 1 on any mismatch.
 #   make k8s-netpol-check          (or: deploy/scripts/netpol-check.sh [kubectl args…])
 set -euo pipefail
-KUBECTL=(${KUBECTL:-kubectl} "$@")
+KUBECTL=("${KUBECTL:-kubectl}" "$@")
 NS=ticket-booking
 DATA=ticket-booking-data.svc.cluster.local
 APP=ticket-booking.svc.cluster.local

@@ -1,0 +1,21 @@
+# Production overlay. Phase 8 creates it so the release pipeline has somewhere to write image references;
+# Phase 9 adds what production needs (Secrets from a secret manager, ingress, replicas, data services).
+#
+# The `images` block is written by .github/workflows/release.yml (job `promote`) with
+# `kustomize edit set image`: every reference is the git SHA of the commit it was built from *and* the
+# digest of the signed image — the digest is what the cluster pulls, the tag is for humans.
+# Do not edit it by hand; to roll back, revert the promote commit.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../base
+images:
+- name: ticket-booking/booking
+  newName: ghcr.io/huydevct/ticket-booking/booking
+  newTag: unreleased
+- name: ticket-booking/payment
+  newName: ghcr.io/huydevct/ticket-booking/payment
+  newTag: unreleased
+- name: ticket-booking/realtime
+  newName: ghcr.io/huydevct/ticket-booking/realtime
+  newTag: unreleased

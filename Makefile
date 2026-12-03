@@ -31,6 +31,13 @@ KIND_VERSION          := v0.33.0
 KUBECTL_VERSION       := v1.35.8
 TILT_VERSION          := 0.37.9
 HELM_VERSION          := v3.22.1
+# CI (Phase 8): the same versions run locally (`make ci`) and in GitHub Actions.
+GOVULNCHECK_VERSION   := v1.10.0
+ACTIONLINT_VERSION    := v1.7.12
+HADOLINT_VERSION      := v2.15.1
+KUBECONFORM_VERSION   := v0.8.0
+KUSTOMIZE_VERSION     := v5.8.3
+TRIVY_VERSION         := 0.77.0
 
 # Tools are installed per-project into ./bin so every machine/CI uses the same versions.
 BIN_DIR := $(CURDIR)/bin
@@ -59,7 +66,7 @@ help: ## Show this help
 # Stamp files (bin/.name-version) make tools reinstall automatically when a version is bumped.
 $(BIN_DIR)/.golangci-lint-$(GOLANGCI_LINT_VERSION):
 	@mkdir -p $(BIN_DIR) && rm -f $(BIN_DIR)/.golangci-lint-*
-	curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh | sh -s -- -b $(BIN_DIR) $(GOLANGCI_LINT_VERSION)
+	curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/$(GOLANGCI_LINT_VERSION)/install.sh | sh -s -- -b $(BIN_DIR) $(GOLANGCI_LINT_VERSION)
 	@touch $@
 
 $(BIN_DIR)/.goose-$(GOOSE_VERSION):
@@ -111,11 +118,50 @@ $(BIN_DIR)/.helm-$(HELM_VERSION):
 
 K8S_TOOLS := $(BIN_DIR)/.kind-$(KIND_VERSION) $(BIN_DIR)/.kubectl-$(KUBECTL_VERSION) $(BIN_DIR)/.tilt-$(TILT_VERSION) $(BIN_DIR)/.helm-$(HELM_VERSION)
 
+$(BIN_DIR)/.govulncheck-$(GOVULNCHECK_VERSION):
+	@mkdir -p $(BIN_DIR) && rm -f $(BIN_DIR)/.govulncheck-*
+	GOBIN=$(BIN_DIR) go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
+	@touch $@
+
+$(BIN_DIR)/.actionlint-$(ACTIONLINT_VERSION):
+	@mkdir -p $(BIN_DIR) && rm -f $(BIN_DIR)/.actionlint-*
+	GOBIN=$(BIN_DIR) go install github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
+	@touch $@
+
+$(BIN_DIR)/.hadolint-$(HADOLINT_VERSION):
+	@mkdir -p $(BIN_DIR) && rm -f $(BIN_DIR)/.hadolint-*
+	curl -sSfLo $(BIN_DIR)/hadolint https://github.com/hadolint/hadolint/releases/download/$(HADOLINT_VERSION)/hadolint-linux-x86_64 && chmod +x $(BIN_DIR)/hadolint
+	@touch $@
+
+$(BIN_DIR)/.kubeconform-$(KUBECONFORM_VERSION):
+	@mkdir -p $(BIN_DIR) && rm -f $(BIN_DIR)/.kubeconform-*
+	curl -sSfL https://github.com/yannh/kubeconform/releases/download/$(KUBECONFORM_VERSION)/kubeconform-linux-amd64.tar.gz | tar -xz -C $(BIN_DIR) kubeconform
+	@touch $@
+
+$(BIN_DIR)/.kustomize-$(KUSTOMIZE_VERSION):
+	@mkdir -p $(BIN_DIR) && rm -f $(BIN_DIR)/.kustomize-*
+	curl -sSfL https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F$(KUSTOMIZE_VERSION)/kustomize_$(KUSTOMIZE_VERSION)_linux_amd64.tar.gz | tar -xz -C $(BIN_DIR) kustomize
+	@touch $@
+
+$(BIN_DIR)/.trivy-$(TRIVY_VERSION):
+	@mkdir -p $(BIN_DIR) && rm -f $(BIN_DIR)/.trivy-*
+	curl -sSfL https://github.com/aquasecurity/trivy/releases/download/v$(TRIVY_VERSION)/trivy_$(TRIVY_VERSION)_Linux-64bit.tar.gz | tar -xz -C $(BIN_DIR) trivy
+	@touch $@
+
+CI_TOOLS := $(BIN_DIR)/.govulncheck-$(GOVULNCHECK_VERSION) $(BIN_DIR)/.actionlint-$(ACTIONLINT_VERSION) $(BIN_DIR)/.hadolint-$(HADOLINT_VERSION) \
+	$(BIN_DIR)/.kubeconform-$(KUBECONFORM_VERSION) $(BIN_DIR)/.kustomize-$(KUSTOMIZE_VERSION) $(BIN_DIR)/.trivy-$(TRIVY_VERSION)
+
 .PHONY: tools
 tools: $(BIN_DIR)/.golangci-lint-$(GOLANGCI_LINT_VERSION) $(BIN_DIR)/.goose-$(GOOSE_VERSION) $(BIN_DIR)/.sqlc-$(SQLC_VERSION) $(PROTO_TOOLS) ## Install pinned dev tools into ./bin
 
 .PHONY: k8s-tools
 k8s-tools: $(K8S_TOOLS) ## Install kind, kubectl, tilt and helm into ./bin
+
+.PHONY: kustomize-tool
+kustomize-tool: $(BIN_DIR)/.kustomize-$(KUSTOMIZE_VERSION) # only kustomize (release.yml › promote)
+
+.PHONY: ci-tools
+ci-tools: $(CI_TOOLS) ## Install govulncheck, actionlint, hadolint, kubeconform, kustomize, trivy into ./bin
 
 # ---------------------------------------------------------------------------
 ##@ Local infrastructure (docker compose)
@@ -195,8 +241,8 @@ proto: $(PROTO_TOOLS) ## Lint .proto files and generate Go code into gen/go
 	$(BUF) generate
 
 .PHONY: proto-breaking
-proto-breaking: $(BIN_DIR)/.buf-$(BUF_VERSION) ## Fail if .proto changes break compatibility with main (against=<git ref>)
-	$(BUF) breaking --against '.git#branch=$(or $(against),main)'
+proto-breaking: $(BIN_DIR)/.buf-$(BUF_VERSION) ## Fail if .proto changes break compatibility with main (against=<git ref>, e.g. origin/main)
+	$(BUF) breaking --against '.git#ref=$(or $(against),main)'
 
 .PHONY: run-mockbank
 run-mockbank: ## Run the mock bank used by the payment service (latency + random failures)
@@ -252,7 +298,69 @@ cover: ## Run tests with coverage report (coverage/<module>.out)
 	done
 
 .PHONY: check
-check: lint test ## What CI runs: lint + test
+check: lint test ## Lint + all tests (the quick local gate; `make ci` runs everything CI runs)
+
+# ---------------------------------------------------------------------------
+##@ CI — what .github/workflows/ci.yml runs (docs/ci-cd.md). MODULES=<dir> limits Go targets to one module.
+# ---------------------------------------------------------------------------
+# Every kustomization that is deployed somewhere; all of them are validated.
+KUSTOMIZATIONS := deploy/k8s/base deploy/k8s/overlays/local deploy/k8s/overlays/prod deploy/k8s/data/local
+# Schemas: Kubernetes itself (matching the cluster version) + community schemas for the CRDs
+# (CloudNativePG), pinned to a commit of the catalog.
+KUBECONFORM_K8S := $(patsubst v%,%,$(KUBECTL_VERSION))
+CRD_SCHEMAS     := https://raw.githubusercontent.com/datreeio/CRDs-catalog/a156431e79b70bc42c4a280a90abc1d5f1045e69/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json
+# Image scan policy: fail on HIGH/CRITICAL vulnerabilities that have a fix available.
+TRIVY_SEVERITY  ?= HIGH,CRITICAL
+
+.PHONY: ci
+ci: lint mod-check vuln cover proto-check lint-docker lint-k8s lint-actions images scan ## Everything CI runs on a pull request, locally
+
+.PHONY: vuln
+# GOWORK=off: check each module with the versions in its own go.mod — what the Dockerfile ships. In
+# workspace mode Go picks the highest version any module asks for, which can hide an old, vulnerable
+# dependency of one service behind a newer one required elsewhere.
+vuln: $(BIN_DIR)/.govulncheck-$(GOVULNCHECK_VERSION) ## govulncheck every module (as shipped: GOWORK=off): known vulnerabilities in code that is actually called
+	@for m in $(MODULES); do echo "==> vuln $$m"; (cd $$m && GOWORK=off govulncheck ./...); done
+
+.PHONY: mod-check
+mod-check: ## Fail if a go.mod/go.sum is not tidy outside the workspace (the Docker build uses GOWORK=off)
+	@for m in $(MODULES); do echo "==> mod-check $$m"; (cd $$m && GOWORK=off go mod tidy -diff) || exit 1; done
+
+.PHONY: proto-check
+proto-check: $(PROTO_TOOLS) ## buf lint + fail if the generated code in gen/go is not up to date
+	$(BUF) lint
+	$(BUF) generate
+	@# Generated files only (go.mod/go.sum of gen/go are not generated); untracked = a new file not committed.
+	@changed=$$(git status --porcelain -- ':(glob)gen/go/**/*.pb.go'); \
+	if [ -n "$$changed" ]; then echo "$$changed"; echo "gen/go is out of date: run make proto and commit the result"; exit 1; fi
+
+.PHONY: lint-docker
+lint-docker: $(BIN_DIR)/.hadolint-$(HADOLINT_VERSION) ## hadolint the Dockerfile
+	hadolint Dockerfile
+
+.PHONY: lint-k8s
+lint-k8s: $(BIN_DIR)/.kustomize-$(KUSTOMIZE_VERSION) $(BIN_DIR)/.kubeconform-$(KUBECONFORM_VERSION) ## Render every kustomization and validate it against the API schemas (offline from the cluster)
+	@for k in $(KUSTOMIZATIONS); do echo "==> kubeconform $$k"; \
+		kustomize build $$k | kubeconform -strict -summary -kubernetes-version $(KUBECONFORM_K8S) \
+			-schema-location default -schema-location '$(CRD_SCHEMAS)' || exit 1; \
+	done
+
+.PHONY: lint-actions
+lint-actions: $(BIN_DIR)/.actionlint-$(ACTIONLINT_VERSION) ## actionlint the GitHub workflows (+ shellcheck of run: scripts when installed)
+	actionlint
+
+.PHONY: images
+images: ## Build the service images (buildx, linux/amd64): ticket-booking/<svc>:$(IMAGE_TAG)
+	@for s in $(IMAGES); do \
+		docker buildx build --platform linux/amd64 --load --build-arg SERVICE=$$s \
+			--build-arg VERSION=$$(git rev-parse --short=12 HEAD) -t ticket-booking/$$s:$(IMAGE_TAG) . || exit 1; \
+	done
+
+.PHONY: scan
+scan: $(BIN_DIR)/.trivy-$(TRIVY_VERSION) ## Trivy: fail on fixable HIGH/CRITICAL vulnerabilities in the images (build them first: make images)
+	@for s in $(IMAGES); do echo "==> trivy ticket-booking/$$s:$(IMAGE_TAG)"; \
+		trivy image --quiet --exit-code 1 --ignore-unfixed --severity $(TRIVY_SEVERITY) ticket-booking/$$s:$(IMAGE_TAG) || exit 1; \
+	done
 
 # ---------------------------------------------------------------------------
 ##@ Database migrations (goose) — SERVICE=booking by default
@@ -364,12 +472,8 @@ k8s-addons: $(K8S_TOOLS) ## Install metrics-server, the CloudNativePG operator a
 		--namespace ticket-booking-data -f deploy/helm/redpanda.yaml --wait --timeout 10m
 
 .PHONY: k8s-images
-k8s-images: ## Build the service images (buildx, linux/amd64) and load them into kind
-	@for s in $(IMAGES); do \
-		docker buildx build --platform linux/amd64 --load --build-arg SERVICE=$$s \
-			--build-arg VERSION=$$(git rev-parse --short=12 HEAD) -t ticket-booking/$$s:$(IMAGE_TAG) . && \
-		kind load docker-image --name $(KIND_CLUSTER) ticket-booking/$$s:$(IMAGE_TAG) || exit 1; \
-	done
+k8s-images: images ## Build the service images and load them into kind
+	@for s in $(IMAGES); do kind load docker-image --name $(KIND_CLUSTER) ticket-booking/$$s:$(IMAGE_TAG) || exit 1; done
 
 .PHONY: k8s-deploy
 k8s-deploy: k8s-up k8s-addons k8s-images ## Everything without Tilt: add-ons, data services, migrations, services

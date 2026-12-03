@@ -13,8 +13,9 @@ it can be redone from scratch without this repository's history. Why things are 
 | [E](#e-day-2-operations-on-the-cluster) | Day-2: deploy a change, logs, database, scaling, node drain, upgrades | 7 |
 | [F](#f-teardown) | Teardown | — |
 | [G](#g-troubleshooting) | Troubleshooting | — |
+| [H](#h-cicd-github-actions) | CI/CD on GitHub Actions: one-time setup, daily flow, release, rollback, troubleshooting | 8 |
 
-Later phases add CI/CD (Phase 8) and the production cluster (Phase 9) here.
+Phase 9 adds the production cluster here.
 
 ## Prerequisites
 
@@ -25,9 +26,10 @@ Later phases add CI/CD (Phase 8) and the production cluster (Phase 9) here.
 | Go | 1.27.4 (`go.work`) | `go version` |
 | make, git, curl, python3 | — | |
 | Free RAM | ~4 GB for part A+B, ~8 GB for part D | `free -g` |
+| GitHub CLI (part H only) | 2.x | `gh --version`; install: https://cli.github.com, then `gh auth login` |
 
-Everything else (linters, goose, kind, kubectl, tilt, helm) is installed **into `./bin`** at pinned versions by `make tools` /
-`make k8s-tools`; the Makefile puts `./bin` first on `PATH`. Run Make targets from the repository root.
+Everything else (linters, goose, kind, kubectl, tilt, helm, CI scanners) is installed **into `./bin`** at pinned versions by `make tools` /
+`make k8s-tools` / `make ci-tools`; the Makefile puts `./bin` first on `PATH`. Run Make targets from the repository root.
 
 Ports used on the host: 5432 (Postgres), 16379 (Valkey), 19092/18081/18082/19644 (Redpanda), 8080 (Redpanda Console), 8000, 8085,
 9090–9095, 9200 (services, part A), 19090/3000/3200/4318 (part B), 30080/30085 (part D). Change the compose ones in `.env`.
@@ -289,3 +291,171 @@ included) without changing anything.
 | `field is immutable` when applying a Job | Delete the Job first (D4b.4) |
 | Port 30080/30085 already allocated | Something else uses it: change `hostPort` in `deploy/kind/cluster.yaml` and recreate the cluster |
 | Order stays `confirming` in the cluster | Workers or Redpanda: `$K -n ticket-booking logs deploy/booking-worker`, `$K -n ticket-booking-data exec redpanda-0 -c redpanda -- rpk cluster info` |
+
+---
+
+## H. CI/CD (GitHub Actions)
+
+Pipelines: `.github/workflows/ci.yml` (pull requests and pushes to main) and `release.yml` (green CI on main → signed images in GHCR
+→ prod overlay). Main is protected in one of two modes — **`direct`** (default: push straight to main, CI gates the release) or **`pr`**
+(pull requests only, CI gates the merge); comparison: [ci-cd.md › Two ways to protect main](ci-cd.md#two-ways-to-protect-main).
+How they work and why: [ci-cd.md](ci-cd.md). Everything below assumes the repository is `huydevct/ticket-booking`; replace it if you
+fork.
+
+### H0. Before pushing workflow changes: run CI locally
+
+```bash
+make ci-tools                    # govulncheck, actionlint, hadolint, kubeconform, kustomize, trivy → ./bin
+make ci                          # everything ci.yml runs: lint, mod-check, vuln, cover, proto-check, lint-docker, lint-k8s, lint-actions, images, scan
+.github/scripts/changes.sh main  # which modules/services CI will check for your branch
+```
+
+✔ `make ci` ends without error. For `make lint-actions` to also check the shell in `run:` blocks (as GitHub does), install
+shellcheck (`sudo apt install shellcheck`).
+
+### H1. One-time setup
+
+Order matters: the workflows must exist on GitHub before a ruleset can require their check (`MODE=pr`).
+
+**1. Push the workflows:**
+
+```bash
+git push origin main
+```
+
+✔ GitHub › Actions: a `ci` run starts and should be green; when it finishes, a `release` run starts, builds and pushes the three images,
+then its `promote` job fails or waits — the environment and deploy key do not exist yet. That is expected; it is redone in step 4.
+
+**2. Settings, environment, deploy key, ruleset** — with the GitHub CLI logged in as the repository admin:
+
+```bash
+gh auth login                        # once: GitHub.com, HTTPS, browser
+.github/setup/github-setup.sh        # MODE=direct (default): you keep pushing straight to main
+MODE=pr .github/setup/github-setup.sh   # or: pull requests only (switch any time by re-running with the other mode)
+# add SHA_PINNING=true to also make GitHub reject actions not pinned to a commit SHA
+```
+
+It does (each step is safe to re-run; the same by hand in the web UI is listed under each):
+
+| Step | API call | By hand |
+|---|---|---|
+| `GITHUB_TOKEN` read-only by default | `PUT repos/…/actions/permissions/workflow` | Settings › Actions › General › Workflow permissions: *Read repository contents*; untick *Allow GitHub Actions to create and approve pull requests* |
+| Environment `prod`, you as reviewer, only from `main` | `PUT repos/…/environments/prod` + branch policy `main` | Settings › Environments › New environment `prod` › *Required reviewers*: you › *Deployment branches*: Selected branches → `main` |
+| Deploy key + secret | `ssh-keygen`, `gh repo deploy-key add --allow-write`, `gh secret set DEPLOY_KEY --env prod` | `ssh-keygen -t ed25519 -N "" -f key`; Settings › Deploy keys › Add: `key.pub`, *Allow write access*; Settings › Environments › prod › Add secret `DEPLOY_KEY` = content of `key`; delete both files |
+| Ruleset on main, `MODE=direct` | `POST`/`PUT repos/…/rulesets` with `ruleset-main-direct.json` | Settings › Rules › Rulesets › New branch ruleset `main`: target default branch; *Restrict deletions*, *Block force pushes*; nothing else |
+| Ruleset on main, `MODE=pr` | same with `ruleset-main.json` | as above, plus *Require a pull request* (0 approvals, resolve conversations), *Require status checks* → `ci-ok` (GitHub Actions), *Require branches to be up to date*; *Bypass list*: Deploy keys |
+
+✔ Settings › Rules shows ruleset `main` *Active*; Environments › `prod` shows 1 reviewer and secret `DEPLOY_KEY`; Deploy keys shows
+`release-promote` (read/write).
+
+`MODE=direct`: you keep pushing to main as before; force-push and deleting main are refused.
+⚠ `MODE=pr`: from now on **nobody pushes to main directly** — admins included. Work on a branch and merge through a pull request.
+
+**3. Package visibility (optional).** The images are created private in GHCR, linked to the repository. Phase 9's cluster either gets
+a pull secret or you make them public: GitHub › your profile › Packages › `ticket-booking/<service>` › Package settings › Change
+visibility.
+
+**4. First release.** GitHub › Actions › `release` › *Run workflow* (branch main) → builds all three services → `promote` waits →
+*Review deployments* › tick `prod` › *Approve and deploy*.
+
+✔ A commit `deploy(prod): booking,payment,realtime → <sha> [skip ci]` by github-actions[bot] appears on main;
+`deploy/k8s/overlays/prod/kustomization.yaml` holds `newTag: <sha>` and `digest: sha256:…` for each service.
+✔ Verify a signature yourself (install cosign: https://docs.sigstore.dev/cosign/system_config/installation/):
+
+```bash
+.github/scripts/prod-tag.sh booking            # the commit production runs for booking
+DIGEST=$(awk '/digest:/{d=$3} /name: ticket-booking\/booking$/{print d; exit}' deploy/k8s/overlays/prod/kustomization.yaml)
+cosign verify ghcr.io/huydevct/ticket-booking/booking@$DIGEST \
+  --certificate-identity https://github.com/huydevct/ticket-booking/.github/workflows/release.yml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+(`awk` reads the kustomize entry, whose keys are sorted `digest, name, …`; with `yq` installed:
+`yq '.images[] | select(.name == "ticket-booking/booking") | .digest' deploy/k8s/overlays/prod/kustomization.yaml`.)
+
+**5. Prove the gate** (once, recommended). A pull request works in both modes and leaves main untouched:
+
+```bash
+git switch -c test/red-ci
+echo 'package booking; func broken() { var unused int }' > services/booking/broken.go
+git add -A && git commit -m "test: CI must fail" && git push -u origin test/red-ci
+gh pr create --fill
+```
+
+✔ The PR shows `go (services/booking)` ✘ and `ci-ok` ✘ (`MODE=pr`: the *Merge* button is blocked). Close the PR and delete the branch:
+`gh pr close --delete-branch`, `git switch main && git branch -D test/red-ci`.
+
+`MODE=direct` — that a red commit on main is not released: push the same broken file to main, watch `ci` turn red and **no** `release`
+run continue (Actions › release shows the run *skipped*), then `git revert HEAD && git push` — CI green again, and the release that
+follows builds nothing (no service differs from production).
+
+### H2. Daily flow
+
+`MODE=direct`:
+
+```bash
+make check                         # or make ci before pushing workflow/Docker/manifest changes
+git push origin main
+gh run watch                       # follow the ci run (or the Actions tab)
+```
+
+Red CI: fix it and push again (or `git revert`). Nothing is released until main is green. Green: a `release` run starts; approve `prod`
+when you want it deployed. `git pull` afterwards brings the bot's promote commit — **pull before your next push**, or your push is
+rejected as non-fast-forward (`git pull --rebase` then push).
+
+`MODE=pr`:
+
+```bash
+git switch -c feat/x               # work on a branch
+make check                         # or make ci before pushing workflow/Docker/manifest changes
+git push -u origin feat/x && gh pr create --fill
+gh pr checks --watch               # wait for ci-ok
+gh pr merge --squash --delete-branch
+git switch main && git pull
+```
+
+After the merge (and green CI on main): Actions › `release` → approve `prod` when you want it deployed (or leave it waiting: the next release includes
+everything not yet promoted). `git pull` afterwards brings the bot's promote commit.
+
+### H3. Rollback
+
+Production follows `deploy/k8s/overlays/prod`, so a rollback is a git revert of a promote commit, through a PR:
+
+```bash
+git log --oneline -- deploy/k8s/overlays/prod      # find the deploy(prod) commit to undo
+git switch -c rollback/<sha> && git revert <commit> && git push -u origin rollback/<sha> && gh pr create --fill
+```
+
+The next release starts from what the overlay then says (it rebuilds the services whose code differs from it). To roll back the code
+too, revert the code change itself in another PR.
+
+### H4. Maintenance
+
+| Task | How |
+|---|---|
+| Bump a tool/scanner | Its `*_VERSION` in the Makefile (the CI tool cache follows the Makefile hash) |
+| Bump an action | Dependabot PRs (weekly, grouped). By hand: `git ls-remote https://github.com/<owner>/<action> refs/tags/vX.Y.Z` → put the commit SHA in `uses:` and the tag in the comment |
+| A Trivy finding without a fix you accept | `.trivyignore` with the ID, the reason and a review date |
+| A govulncheck finding | upgrade the module in every affected `go.mod` (`go get mod@fixed`, `make tidy`) |
+| Rotate the deploy key | Settings › Deploy keys › delete `release-promote`, then `.github/setup/github-setup.sh` |
+| Change the reviewers | Settings › Environments › prod |
+
+### H5. Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| PR stuck on "Expected — Waiting for status to be reported" for `ci-ok` | The workflow did not start (ci.yml ignores no paths, so it always should): Actions tab shows a YAML/startup error — `make lint-actions` locally. Or the PR has a merge conflict (`pull_request` runs on the merge commit) |
+| `go (…)` red but `make check` green locally | `make check` runs in workspace mode; CI's `mod-check` and `vuln` do not: run `make lint mod-check cover vuln MODULES=<module>`. Or a race only under CI's CPU count (`go test -race -count=5`) |
+| `mod-check` red | `(cd <module> && GOWORK=off go mod tidy)` and commit `go.mod`/`go.sum` |
+| `proto` red: `gen/go is out of date` | Run `make proto` and commit `gen/go` |
+| `proto` red: breaking change | Intended? Add a new field/RPC instead of changing one (expand/contract); see [development.md › Protobuf & gRPC](development.md) |
+| `image` red at `trivy` | A fixable HIGH/CRITICAL CVE: bump the base image digest (Dockerfile) or the Go module; `make images scan IMAGES=<svc>` locally |
+| `release` › `image` 403 on push to ghcr.io | Settings › Actions › Workflow permissions must not block `packages: write` per job; for an existing package created elsewhere: package settings › *Manage Actions access* › add this repository with *Write* |
+| `cosign sign` fails `getting OIDC token` | `id-token: write` missing on the job (it is set in release.yml — check a local edit) |
+| `promote` fails `Permission denied (publickey)` | `DEPLOY_KEY` secret missing in environment `prod`, or the deploy key lacks write access — rerun `github-setup.sh` |
+| `promote` push rejected by the ruleset | `MODE=pr`: the bypass list must contain *Deploy keys* (`ruleset-main.json`) |
+| No `release` after a push to main | Expected if `ci` was red or cancelled (a newer push superseded it): release runs only after a green CI of a push to main. Check Actions › ci for that commit |
+| `git push` to main rejected (`MODE=direct`) | non-fast-forward: the bot pushed a promote commit — `git pull --rebase && git push`. Never `--force` (blocked anyway) |
+| `promote` fails at `cosign verify` | The image was not signed by `release.yml` on `main` (a run from another branch or workflow) — rerun release from main |
+| Release built nothing | `changes` found every service unchanged since the commit production runs — expected after a docs-only merge |
+

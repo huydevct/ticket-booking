@@ -96,7 +96,8 @@ Details: [observability.md](observability.md), [ADR-0015](adr/0015-observability
 Each service ships as one container image (distroless, non-root) holding all its commands. On Kubernetes the services run in namespace
 `ticket-booking`, the data services in `ticket-booking-data` (PostgreSQL by CloudNativePG, Redpanda by its Helm chart, Valkey); a
 migration Job per database runs before each rollout, and a pod is ready only once its schema version is applied. Locally: a kind cluster
-driven by Tilt. Design: [kubernetes.md](kubernetes.md); steps: [deployment.md](deployment.md).
+driven by Tilt. Releases: every commit on main that passes CI builds signed images (GHCR, tagged with the git SHA) and, after approval, writes their
+digests into `deploy/k8s/overlays/prod` — the cluster pulls from git ([ci-cd.md](ci-cd.md)). Design: [kubernetes.md](kubernetes.md); steps: [deployment.md](deployment.md).
 
 ## Service internals
 
@@ -357,3 +358,4 @@ partitions move to another replica at once (a crashed consumer is replaced after
 | [0015](adr/0015-observability-otel-traces-prometheus-slo.md) | Observability: OpenTelemetry traces, Prometheus metrics linked by exemplars, SLOs with burn-rate alerts | Accepted |
 | [0016](adr/0016-outbox-relay-listen-notify.md) | Outbox relay wakes up on LISTEN/NOTIFY; polling is only a safety net | Accepted |
 | [0017](adr/0017-kubernetes-local-platform.md) | Local Kubernetes: kind + Calico + Tilt, Kustomize base/overlays, operators for data, schema-gated readiness, zero-downtime shutdown | Accepted |
+| [0018](adr/0018-ci-cd-supply-chain.md) | CI/CD: thin GitHub Actions over `make`, cosign keyless signing + SBOM, GitOps promotion by digest via a deploy key | Accepted |
