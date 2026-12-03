@@ -804,9 +804,9 @@ Quy ước như Phase 9: **[x]** = có trong repo và đã chạy (cluster kind 
   🖐 Đưa rule lên Grafana Cloud (J4)
 - [x] README: sơ đồ (mermaid), bảng kết quả đo kèm lệnh tái hiện, link ADR, demo GIF (`docs/assets/demo.gif`, `make demo-gif` bằng VHS
   trong Docker), chạy local bằng một lệnh (`make up && make app-up && make demo`, compose profile `app`)
-- [ ] Viết bài blog tổng kết (tuỳ chọn) — chưa viết
+- [x] Viết bài blog tổng kết: [`docs/blog/2026-12-tong-ket-ticket-booking.md`](blog/2026-12-tong-ket-ticket-booking.md) (tiếng Việt)
 - [x] Cập nhật documentation: `docker.md` (mới), `runbooks.md` (mới), `kubernetes.md`, `deployment.md` (J, F10), `observability.md`,
-  `configuration.md`, `development.md`, `getting-started.md`, `api.md` + OpenAPI (503 khi login quá tải), ADR-0020
+  `configuration.md`, `development.md`, `getting-started.md`, `api.md` + OpenAPI (503 khi login quá tải), ADR-0020, bài blog
 
 **Xong khi:** người lạ đọc README hiểu hệ thống trong 5 phút và chạy được local.
 - Kiểm chứng: bản copy sạch của repo (không `bin/`, không `.env`, không Go) → `make up && make app-up && make demo` chạy trọn: một người

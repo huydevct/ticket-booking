@@ -154,3 +154,4 @@ Do not run this together with `make app-up`: they use the same ports. Other setu
 | [Configuration](docs/configuration.md) | Environment variables and ports |
 | [ADRs](docs/adr/) | 20 architecture decisions and their rationale (index in [architecture.md](docs/architecture.md#architecture-decisions)) |
 | [Roadmap](docs/ROADMAP.md) | Phased development plan and progress |
+| [Retrospective (blog, Vietnamese)](docs/blog/2026-12-tong-ket-ticket-booking.md) | What was hard, what was measured, the two bugs chaos testing found, what is still open |
