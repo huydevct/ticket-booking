@@ -22,6 +22,9 @@ Never commit real secrets. Invalid or missing required values make the service *
 | `REDPANDA_CONSOLE_PORT` | `8080` | Redpanda Console port |
 | `PROMETHEUS_PORT` | `19090` | Prometheus on the host (`make obs-up`) |
 | `GRAFANA_PORT` | `3000` | Grafana on the host (`make obs-up`) |
+| `BOOKING_HTTP_PORT` | `8000` | Booking API on the host (`make app-up`, `make demo`) |
+| `REALTIME_PORT` | `8085` | Realtime WebSocket on the host (`make app-up`) |
+| `COMPOSE_PROJECT_NAME` | `ticket-booking` | Prefix of containers and volumes: another value runs a second, separate copy of the stack (with other ports) |
 
 Other fixed Redpanda ports: `18081` (schema registry), `18082` (HTTP proxy), `19644` (admin API). Tempo: `4318` (OTLP/HTTP in), `3200` (API).
 
@@ -51,6 +54,8 @@ Override on the command line: `make migrate-up SERVICE=payment DB_URL=postgres:/
 | `JWT_AUDIENCE` | `ticket-booking-api` | | `aud` claim |
 | `ACCESS_TOKEN_TTL` | `15m` | | Access token lifetime (Go duration) |
 | `REFRESH_TOKEN_TTL` | `720h` | | Refresh token lifetime; must be longer than the access token TTL |
+| `PASSWORD_HASH_CONCURRENCY` | `4` | | Password hashes (argon2id, 19 MiB each) computed at once per process; others wait. Size it to the pod's memory limit: 4 × 19 MiB fits in 256 Mi |
+| `PASSWORD_HASH_MAX_WAIT` | `3s` | | How long a login/registration waits for a hashing slot before `503` (load shedding instead of an OOM kill) |
 | `HTTP_ADDR` | `:8000` | | Listen address |
 | `ADMIN_ADDR` | `:9095` | | Internal admin port: `/metrics` (OpenMetrics, exemplars), `/healthz`, `/readyz`, `/debug/pprof/`. Never expose it publicly |
 | `HTTP_READ_HEADER_TIMEOUT` | `5s` | | Max time to read request headers (Slowloris protection) |

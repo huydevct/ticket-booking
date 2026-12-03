@@ -18,9 +18,9 @@ var testParams = authn.Argon2idParams{Memory: 1024, Iterations: 1, Parallelism: 
 
 func TestArgon2id(t *testing.T) {
 	t.Parallel()
-	h := authn.NewArgon2id(testParams)
+	h := authn.NewArgon2id(testParams, authn.Limits{Concurrency: 2, MaxWait: time.Second})
 
-	hash, err := h.Hash("correct horse battery staple")
+	hash, err := h.Hash(t.Context(), "correct horse battery staple")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,7 @@ func TestArgon2id(t *testing.T) {
 		t.Errorf("unexpected encoding: %s", hash)
 	}
 
-	other, _ := h.Hash("correct horse battery staple")
+	other, _ := h.Hash(t.Context(), "correct horse battery staple")
 	if other == hash {
 		t.Error("two hashes of the same password must differ (random salt)")
 	}
@@ -42,7 +42,7 @@ func TestArgon2id(t *testing.T) {
 	}{
 		{"correct password", "correct horse battery staple", hash, true, false},
 		{"wrong password", "Correct horse battery staple", hash, false, false},
-		{"hash made with other params still verifies", "pw", mustHash(t, authn.NewArgon2id(authn.Argon2idParams{Memory: 2048, Iterations: 2, Parallelism: 1, SaltLength: 8, KeyLength: 16}), "pw"), true, false},
+		{"hash made with other params still verifies", "pw", mustHash(t, authn.NewArgon2id(authn.Argon2idParams{Memory: 2048, Iterations: 2, Parallelism: 1, SaltLength: 8, KeyLength: 16}, authn.Limits{}), "pw"), true, false},
 		{"garbage", "x", "not-a-hash", false, true},
 		{"wrong algorithm", "x", "$argon2i$v=19$m=1024,t=1,p=1$c2FsdA$aGFzaA", false, true},
 		{"bad base64", "x", "$argon2id$v=19$m=1024,t=1,p=1$!!!$aGFzaA", false, true},
@@ -50,7 +50,7 @@ func TestArgon2id(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := h.Verify(tt.pw, tt.hash)
+			got, err := h.Verify(t.Context(), tt.pw, tt.hash)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -63,7 +63,7 @@ func TestArgon2id(t *testing.T) {
 
 func mustHash(t *testing.T, h *authn.Argon2id, pw string) string {
 	t.Helper()
-	s, err := h.Hash(pw)
+	s, err := h.Hash(t.Context(), pw)
 	if err != nil {
 		t.Fatal(err)
 	}

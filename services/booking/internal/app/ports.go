@@ -199,10 +199,11 @@ type UnitOfWork interface {
 	Do(ctx context.Context, fn func(ctx context.Context, repos Repositories) error) error
 }
 
-// PasswordHasher hashes and verifies passwords.
+// PasswordHasher hashes and verifies passwords. Both are memory-hard and may wait for a free
+// slot: they fail with a domain Unavailable error when the hasher is saturated.
 type PasswordHasher interface {
-	Hash(password string) (string, error)
-	Verify(password, encodedHash string) (bool, error)
+	Hash(ctx context.Context, password string) (string, error)
+	Verify(ctx context.Context, password, encodedHash string) (bool, error)
 }
 
 // AccessTokenIssuer issues short-lived access tokens.

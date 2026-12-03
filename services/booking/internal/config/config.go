@@ -194,6 +194,10 @@ type Auth struct {
 	JWTAudience     string        `env:"JWT_AUDIENCE"      envDefault:"ticket-booking-api"`
 	AccessTokenTTL  time.Duration `env:"ACCESS_TOKEN_TTL"  envDefault:"15m"`
 	RefreshTokenTTL time.Duration `env:"REFRESH_TOKEN_TTL" envDefault:"720h"`
+	// Password hashing (argon2id, 19 MiB each): at most HashConcurrency at once per process, a request
+	// waits up to HashMaxWait for a slot, then gets 503. Size it to the memory limit of the pod.
+	HashConcurrency int           `env:"PASSWORD_HASH_CONCURRENCY" envDefault:"4"`
+	HashMaxWait     time.Duration `env:"PASSWORD_HASH_MAX_WAIT"    envDefault:"3s"`
 }
 
 // MinJWTSecretLength is the minimum HMAC key size for HS256 (RFC 7518 §3.2).
@@ -222,6 +226,9 @@ func (c Config) validate() error {
 	}
 	if c.Auth.AccessTokenTTL >= c.Auth.RefreshTokenTTL {
 		errs = append(errs, errors.New("ACCESS_TOKEN_TTL must be shorter than REFRESH_TOKEN_TTL"))
+	}
+	if c.Auth.HashConcurrency < 1 || c.Auth.HashMaxWait <= 0 {
+		errs = append(errs, errors.New("PASSWORD_HASH_CONCURRENCY must be at least 1 and PASSWORD_HASH_MAX_WAIT positive"))
 	}
 	if c.DB.MaxConns < 1 {
 		errs = append(errs, errors.New("DATABASE_MAX_CONNS must be at least 1"))

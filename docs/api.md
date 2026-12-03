@@ -83,7 +83,7 @@ Every error uses [RFC 9457 Problem Details](https://www.rfc-editor.org/rfc/rfc94
 | 422 | Well-formed but unusable — `Idempotency-Key` reused with a different request |
 | 429 | Per-user rate limit exceeded — wait `Retry-After` seconds (`RateLimit-Limit` / `RateLimit-Remaining` are on every limited response) |
 | 500 | Unexpected error; details are only in the server log, look it up by `request_id` |
-| 503 | `/readyz`: not ready (database down or shutting down); waiting room: Valkey not configured |
+| 503 | `/readyz`: not ready (database down or shutting down); waiting room: Valkey not configured; register/login: too many password hashes at once (`PASSWORD_HASH_MAX_WAIT` exceeded) — retry |
 
 A declined or failed payment is not an HTTP error: confirm returns `202` and the order later becomes `failed` with a `failure_reason`.
 

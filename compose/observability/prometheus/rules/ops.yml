@@ -1,0 +1,40 @@
+# Operational alerts: things that break without any request failing at first. Each one points to
+# its runbook (docs/runbooks.md). Unit tests: tests/ops_test.yml (make rules-test).
+groups:
+  - name: ops-alerts
+    rules:
+      # The outbox relay normally publishes within milliseconds (LISTEN/NOTIFY). A message older
+      # than a minute means the relay is not publishing: Kafka down, or the relay stuck on a dead
+      # database connection (seen in Phase 10 after a PostgreSQL failover, fixed in pkg/dbx).
+      # Checkouts stay in `confirming`, seat maps stop updating.
+      - alert: OutboxStuck
+        expr: max by (job) (outbox_oldest_pending_age_seconds) > 60
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.job }}: outbox messages wait for {{ $value | humanizeDuration }}"
+          description: "The outbox relay of {{ $labels.job }} is not publishing. Checkouts and seat updates are stuck."
+          runbook_url: https://github.com/huydevct/ticket-booking/blob/main/docs/runbooks.md#outbox-stuck
+      # A message that failed every retry went to the dead-letter topic: an order or payment that
+      # will not finish by itself.
+      - alert: KafkaDeadLetters
+        expr: sum by (job, topic) (increase(kafka_consumer_messages_total{outcome="dead_lettered"}[15m])) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.job }}: messages of {{ $labels.topic }} dead-lettered"
+          description: "A consumer gave up on a message after every retry. It needs a look and probably a replay."
+          runbook_url: https://github.com/huydevct/ticket-booking/blob/main/docs/runbooks.md#kafka-consumer-lag-or-dead-letters
+      # Most messages need a retry: a dependency of the handler is failing (database, payment).
+      - alert: KafkaConsumerRetrying
+        expr: |
+          sum by (job, topic) (rate(kafka_consumer_messages_total{outcome="retried"}[5m]))
+          > 0.5 * sum by (job, topic) (rate(kafka_consumer_messages_total[5m]))
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.job }}: most messages of {{ $labels.topic }} are retried"
+          description: "The handler fails for most messages. Lag grows: see the runbook."
+          runbook_url: https://github.com/huydevct/ticket-booking/blob/main/docs/runbooks.md#kafka-consumer-lag-or-dead-letters

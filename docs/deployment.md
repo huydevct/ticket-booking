@@ -15,6 +15,7 @@ it can be redone from scratch without this repository's history. Why things are 
 | [G](#g-troubleshooting) | Troubleshooting | — |
 | [H](#h-cicd-github-actions) | CI/CD on GitHub Actions: one-time setup, daily flow, release, rollback, troubleshooting | 8 |
 | [I](#i-production-k3s-at-home-argo-cd-cloudflare-tunnel) | Production: k3s at home, Argo CD, Cloudflare Tunnel/Access/WAF/R2 (manual dashboard steps), backups, disaster recovery | 9 |
+| [J](#j-everything-in-containers-demo-chaos-and-load-tests) | Everything in containers (one command), demo, chaos and load tests on a cluster, alerts | 10 |
 
 ## Prerequisites
 
@@ -32,7 +33,7 @@ Everything else (linters, goose, kind, kubectl, tilt, helm, CI scanners) is inst
 `make k8s-tools` / `make ci-tools`; the Makefile puts `./bin` first on `PATH`. Run Make targets from the repository root.
 
 Ports used on the host: 5432 (Postgres), 16379 (Valkey), 19092/18081/18082/19644 (Redpanda), 8080 (Redpanda Console), 8000, 8085,
-9090–9095, 9200 (services, part A), 19090/3000/3200/4318 (part B), 30080/30085 (part D). Change the compose ones in `.env`.
+9090–9095, 9200 (services, part A; `make app-up` publishes only 8000 and 8085), 19090/3000/3200/4318 (part B), 30080/30085 (part D). Change the compose ones in `.env`.
 
 ---
 
@@ -120,7 +121,7 @@ What to look at and how: [observability.md](observability.md).
 
 ## C. Images
 
-One image per service, holding all its commands ([kubernetes.md › Images](kubernetes.md#images)).
+One image per service, holding all its commands ([docker.md › Images](docker.md#images)).
 
 ```bash
 docker buildx build --platform linux/amd64 --load \
@@ -271,11 +272,29 @@ stands alone — stop only what you want. 🖐 = by hand in a web dashboard.
 
 | Phase | What runs | Block |
 |---|---|---|
+| 10 | App containers (compose profile `app`), demo/test images, test data from chaos and load tests | [F10](#f10-containers-demo-and-tests-phase-10) |
 | 9 | k3s at home, Argo CD, tunnel, Cloudflare (DNS, Access, WAF, R2), Grafana Cloud, host settings | [F9](#f9-production-phase-9) |
 | 8 | GitHub Actions, rulesets, environment, deploy key, GHCR images, Dependabot | [F8](#f8-cicd-phase-8) |
 | 7 | kind cluster, Tilt, images, host sysctl | [F7](#f7-local-kubernetes-phase-7) |
 | 6 | Prometheus, Tempo, Grafana (compose profile `obs`) | [F6](#f6-observability-stack-phase-6) |
 | 0–5 | Go processes on the host, Postgres/Valkey/Redpanda in compose | [F0](#f0-processes-and-compose-phases-05) |
+
+### F10. Containers, demo and tests (phase 10)
+
+```bash
+make app-down                                       # the app containers (infrastructure and data stay; `make down` also removes them)
+docker image rm ticket-booking/booking:compose ticket-booking/payment:compose ticket-booking/realtime:compose
+docker image rm ticket-booking/demo-recorder ghcr.io/charmbracelet/vhs:v0.10.0 grafana/k6:1.8.3 2>/dev/null   # make demo-gif / loadtest-prod
+rm -f loadtest/results/prod-summary.json
+```
+
+Test data:
+- `make demo`, `make k8s-chaos` and `make loadtest-prod` create users (`admin-…`, `alice-…`, `bob-…`, `k8schaos-…`, `k6-…@example.com`) and
+  events (`Demo Night …`, `k8schaos …`, `k6 load test …`) through the API, and never delete anything.
+- Locally, `make nuke` (F0) removes them with everything else.
+- In production, take the test events off sale with the admin API: `POST /v1/events/{id}/cancel`.
+
+Check: `docker compose --profile app ps -a` → empty; `docker images 'ticket-booking/*'` → no `:compose`, no `demo-recorder`.
 
 ### F9. Production (phase 9)
 
@@ -971,3 +990,74 @@ CloudNativePG sets them on the restored roles (they are *managed roles*), so the
 | `pg-restore` never ready | `$K -n ticket-booking-data logs -l cnpg.io/cluster=pg-restore --all-containers`; wrong `serverName`, or no base backup yet (`make pg-backup-now`) |
 | Node *NotReady* / pods evicted | Memory pressure on the desktop: `$K describe node home` › *Conditions*; reduce workloads or raise `system-reserved` |
 | Machine was off | It boots on power (BIOS, I1.4); k3s starts with it and Argo CD resyncs; check `make prod-status` |
+
+---
+
+## J. Everything in containers, demo, chaos and load tests
+
+Phase 10. Why and what was found: [docker.md › Profile app](docker.md#profile-app-the-whole-system-in-one-command),
+[kubernetes.md › Chaos and load](kubernetes.md#chaos-and-load-in-the-cluster), [runbooks.md](runbooks.md).
+
+**J1. The whole system in containers** (instead of part A's six terminals; not both at once: same ports)
+
+```bash
+make up                         # infrastructure, as A2
+make app-up                     # = docker compose --profile app up -d --build, then waits for /readyz
+make demo                       # scripted purchase through the API
+```
+
+Behind the targets:
+- `make app-up` builds `ticket-booking/<svc>:compose` from the working tree and runs `booking-migrate` and `payment-migrate`
+  (one-shot). Then it starts both APIs and workers, the mock bank and realtime.
+- `make demo` runs `scripts/demo.sh`, which needs only `curl`. It makes a user admin with `docker compose exec postgres psql`.
+
+✔ `make app-up` ends with `ready: http://localhost:8000/docs`.
+✔ `docker compose --profile app ps -a`: both `*-migrate` *Exited (0)*, the rest *Up*.
+✔ `make demo`: one buyer `201`, the other `409`, the order `confirmed` within seconds, one seat `■ sold`.
+
+Re-record the README's GIF after a visible change: `make demo-gif` (VHS in Docker, writes `docs/assets/demo.gif`).
+Stop: `make app-down` (F10).
+
+**J2. Chaos on the local cluster** (part D running)
+
+```bash
+make k8s-chaos SCENARIO=payment     # payment pods deleted mid-checkout
+make k8s-chaos SCENARIO=postgres    # PostgreSQL primary deleted under writes
+```
+
+✔ Each ends with `PASS`. For `postgres`, also read the error window and the per-second line: production shape gives about 11 s until
+`pg` is Ready, a few seconds of errors, and `0 missing`.
+Plain command: `cd loadtest/k8schaos && go run . -kubectl ../../bin/kubectl -context kind-ticket-booking -api http://localhost:30080 -scenario postgres`.
+
+To try a failover with a standby instead (local only):
+1. `$K -n ticket-booking-data patch cluster pg --type merge -p '{"spec":{"instances":2}}'`.
+2. Run the test.
+3. Set the instances back to `1`.
+
+**J3. Load and chaos against production** (after I8; you run these)
+
+1. **Admin for the test event.**
+   - Register on `https://api.<domain>/docs` (or with curl).
+   - Then: `bin/kubectl --context k3s-home -n ticket-booking-data exec -i pg-1 -c postgres -- psql -d booking -c "UPDATE users SET role='admin' WHERE email='<you>'"`.
+2. **Load:**
+   `ADMIN_PASSWORD='…' make loadtest-prod BASE_URL=https://api.<domain> ADMIN_EMAIL=<you>` (3 min, 20 reads/s + 2 orders/s).
+   - ✔ k6 ends with every threshold `✓`. The summary is in `loadtest/results/prod-summary.json`.
+   - Many `403`: Cloudflare *Bot Fight Mode* challenges k6. 🖐 *Security* › *Bots* › off for the test, on again afterwards.
+   - `429` during setup: the `auth` rate limit (I7). The script waits 1.1 s between auth calls, so another client must be logging in
+     from your IP at the same time.
+3. **Chaos** (outside busy hours; users see a few seconds of errors):
+   `make k8s-chaos SCENARIO=postgres CONTEXT=k3s-home API=https://api.<domain>`, then `SCENARIO=payment`.
+   - ✔ `PASS`.
+   - Argo CD does not interfere: deleting pods changes nothing in git, and the controllers recreate them.
+4. 🖐 Take the test events off sale afterwards (F10).
+
+**J4. Alerts in Grafana Cloud** 🖐 (not rehearsed)
+
+The alert rules are `compose/observability/prometheus/rules/slo.yml` and `ops.yml`. Either:
+
+- **With `mimirtool`**, the stack's Prometheus details from *My Account* › stack › *Prometheus* › *Details*:
+  `mimirtool rules load --address=<Prometheus URL without /api/prom> --id=<instance ID> --key=<token with rules:write> compose/observability/prometheus/rules/*.yml`.
+- **By hand:** *Alerts & IRM* › *Alert rules* › *New alert rule*, one per alert, with the same expressions.
+
+Then add a contact point (e-mail) and route `severity=page` to it.
+✔ *Alert rules* lists `OutboxStuck`, `KafkaDeadLetters`, `KafkaConsumerRetrying`, `SLOBurnRateHigh`.

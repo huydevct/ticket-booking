@@ -89,6 +89,7 @@ paths:
               schema: { $ref: "#/components/schemas/User" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "409": { $ref: "#/components/responses/Conflict" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" } # too many password hashes at once: retry
 
   /v1/auth/login:
     post:
@@ -109,6 +110,7 @@ paths:
               schema: { $ref: "#/components/schemas/TokenPair" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" } # too many password hashes at once: retry
 
   /v1/auth/refresh:
     post:
@@ -664,7 +666,7 @@ components:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
     ServiceUnavailable:
-      description: A feature the request needs is unavailable (e.g. the waiting room without Valkey)
+      description: A feature the request needs is unavailable (e.g. the waiting room without Valkey), or the server is saturated (too many password hashes at once) — retry later
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }

@@ -360,3 +360,4 @@ partitions move to another replica at once (a crashed consumer is replaced after
 | [0017](adr/0017-kubernetes-local-platform.md) | Local Kubernetes: kind + Calico + Tilt, Kustomize base/overlays, operators for data, schema-gated readiness, zero-downtime shutdown | Accepted |
 | [0018](adr/0018-ci-cd-supply-chain.md) | CI/CD: thin GitHub Actions over `make`, cosign keyless signing + SBOM, GitOps promotion by digest via a deploy key | Accepted |
 | [0019](adr/0019-production-gitops-home-k3s.md) | Production on home k3s: Argo CD GitOps, Sealed Secrets, CloudNativePG backups to R2, Cloudflare Tunnel (Cloudflare configured by hand) | Accepted |
+| [0020](adr/0020-hardening-from-chaos.md) | Hardening from chaos tests: bounded argon2id concurrency (503), dead database connections detected in seconds (`pkg/dbx`), one PostgreSQL instance | Accepted |

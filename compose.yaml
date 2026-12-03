@@ -2,6 +2,31 @@
 # Host ports are configurable via .env (see .env.example).
 name: ticket-booking
 
+# Shared by the services of profile "app" (below). Local-only secrets, never used anywhere else.
+x-booking: &booking
+  image: ticket-booking/booking:compose
+  build: {context: ., args: {SERVICE: booking}}
+  profiles: [app]
+  restart: unless-stopped
+x-booking-env: &booking-env
+  DATABASE_URL: postgres://${POSTGRES_USER:-booking}:${POSTGRES_PASSWORD:-booking}@postgres:5432/booking?sslmode=disable
+  JWT_SECRET: compose-only-jwt-secret-0123456789abcdef01
+  INTERNAL_AUTH_SECRET: compose-only-internal-secret-0123456789abcd
+  VALKEY_URL: redis://valkey:6379/0
+  KAFKA_BROKERS: redpanda:9092
+  LOG_LEVEL: info
+x-payment: &payment
+  image: ticket-booking/payment:compose
+  build: {context: ., args: {SERVICE: payment}}
+  profiles: [app]
+  restart: unless-stopped
+x-payment-env: &payment-env
+  DATABASE_URL: postgres://${POSTGRES_USER:-booking}:${POSTGRES_PASSWORD:-booking}@postgres:5432/payment?sslmode=disable
+  INTERNAL_AUTH_SECRET: compose-only-internal-secret-0123456789abcd
+  BANK_URL: http://mockbank:9200
+  KAFKA_BROKERS: redpanda:9092
+  LOG_LEVEL: info
+
 services:
   postgres:
     image: postgres:18.7-alpine
@@ -79,6 +104,88 @@ services:
     depends_on:
       redpanda:
         condition: service_healthy
+
+  # ---- The whole system in containers (profile "app": make app-up) ---------------------------
+  # One command instead of six terminals of `make run …`: the same images as Kubernetes (Dockerfile),
+  # built from the working tree. Only the API (8000) and the WebSocket service (8085) are published
+  # on the host. `entrypoint:` picks the binary (the image's ENTRYPOINT is /app/api; `command:` would only
+  # pass arguments to it). Don't run it together with `make run …` on the host (same ports, same Kafka groups).
+
+  booking-migrate:
+    <<: *booking
+    entrypoint: ["/app/migrate"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-booking}:${POSTGRES_PASSWORD:-booking}@postgres:5432/booking?sslmode=disable
+    depends_on: {postgres: {condition: service_healthy}}
+    restart: "no"
+
+  booking-api:
+    <<: *booking
+    environment:
+      <<: *booking-env
+      HTTP_ADDR: :8000
+      DOCS_ENABLED: "true"
+    ports:
+      - "${BOOKING_HTTP_PORT:-8000}:8000"
+    depends_on: &booking-deps
+      booking-migrate: {condition: service_completed_successfully}
+      valkey: {condition: service_healthy}
+      redpanda: {condition: service_healthy}
+
+  booking-worker:
+    <<: *booking
+    entrypoint: ["/app/worker"]
+    environment:
+      <<: *booking-env
+      PAYMENT_ADDR: payment-api:9090
+    depends_on:
+      <<: *booking-deps
+      payment-api: {condition: service_started}
+
+  payment-migrate:
+    <<: *payment
+    entrypoint: ["/app/migrate"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-booking}:${POSTGRES_PASSWORD:-booking}@postgres:5432/payment?sslmode=disable
+    depends_on: {postgres: {condition: service_healthy}}
+    restart: "no"
+
+  payment-api:
+    <<: *payment
+    environment:
+      <<: *payment-env
+      GRPC_ADDR: :9090
+      ALLOWED_CALLERS: booking
+    depends_on: &payment-deps
+      payment-migrate: {condition: service_completed_successfully}
+      redpanda: {condition: service_healthy}
+
+  payment-worker:
+    <<: *payment
+    entrypoint: ["/app/worker"]
+    environment: *payment-env
+    depends_on: *payment-deps
+
+  mockbank:
+    <<: *payment
+    entrypoint: ["/app/mockbank"]
+    environment:
+      MOCKBANK_ADDR: :9200
+      LOG_LEVEL: info
+
+  realtime:
+    image: ticket-booking/realtime:compose
+    build: {context: ., args: {SERVICE: realtime}}
+    profiles: [app]
+    restart: unless-stopped
+    environment:
+      HTTP_ADDR: :8085
+      LOG_LEVEL: info
+      KAFKA_BROKERS: redpanda:9092
+      WS_ALLOWED_ORIGINS: "localhost:*"
+    ports:
+      - "${REALTIME_PORT:-8085}:8085"
+    depends_on: {redpanda: {condition: service_healthy}}
 
   # ---- Observability (profile "obs": make obs-up) -------------------------------------------
   # The Go processes run on the host (make run …): Prometheus scrapes their admin ports through

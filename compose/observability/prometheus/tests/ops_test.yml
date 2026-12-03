@@ -1,0 +1,58 @@
+# promtool unit tests for ops.yml: make rules-test
+rule_files:
+  - ../rules/ops.yml
+
+evaluation_interval: 1m
+
+tests:
+  # The relay of booking-worker stops at minute 5; payment-worker keeps up.
+  - interval: 1m
+    input_series:
+      - series: 'outbox_oldest_pending_age_seconds{job="booking-worker"}'
+        values: '0 0 0 0 0 0 60 120 180 240 300 360 420'
+      - series: 'outbox_oldest_pending_age_seconds{job="payment-worker"}'
+        values: '0x12'
+    alert_rule_test:
+      - eval_time: 7m    # 120 s old, but not yet for 2 minutes
+        alertname: OutboxStuck
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: OutboxStuck
+        exp_alerts:
+          - exp_labels: { job: booking-worker, severity: page }
+            exp_annotations:
+              summary: "booking-worker: outbox messages wait for 5m 0s"
+              description: "The outbox relay of booking-worker is not publishing. Checkouts and seat updates are stuck."
+              runbook_url: https://github.com/huydevct/ticket-booking/blob/main/docs/runbooks.md#outbox-stuck
+
+  # One dead letter at minute 3; most messages retried from minute 0 on another topic.
+  - interval: 1m
+    input_series:
+      - series: 'kafka_consumer_messages_total{job="booking-worker",topic="payment.events",outcome="ok"}'
+        values: '0+10x30'
+      - series: 'kafka_consumer_messages_total{job="booking-worker",topic="payment.events",outcome="dead_lettered"}'
+        values: '0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'kafka_consumer_messages_total{job="payment-worker",topic="payment.commands",outcome="ok"}'
+        values: '0+1x30'
+      - series: 'kafka_consumer_messages_total{job="payment-worker",topic="payment.commands",outcome="retried"}'
+        values: '0+9x30'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: KafkaDeadLetters
+        exp_alerts:
+          - exp_labels: { job: booking-worker, topic: payment.events, severity: ticket }
+            exp_annotations:
+              summary: "booking-worker: messages of payment.events dead-lettered"
+              description: "A consumer gave up on a message after every retry. It needs a look and probably a replay."
+              runbook_url: https://github.com/huydevct/ticket-booking/blob/main/docs/runbooks.md#kafka-consumer-lag-or-dead-letters
+      - eval_time: 25m   # the dead letter left the 15-minute window
+        alertname: KafkaDeadLetters
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: KafkaConsumerRetrying
+        exp_alerts:
+          - exp_labels: { job: payment-worker, topic: payment.commands, severity: ticket }
+            exp_annotations:
+              summary: "payment-worker: most messages of payment.commands are retried"
+              description: "The handler fails for most messages. Lag grows: see the runbook."
+              runbook_url: https://github.com/huydevct/ticket-booking/blob/main/docs/runbooks.md#kafka-consumer-lag-or-dead-letters

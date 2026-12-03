@@ -2,6 +2,7 @@ go 1.27.4
 
 use (
 	./gen/go
+	./loadtest/k8schaos
 	./loadtest/rollout
 	./loadtest/sagachaos
 	./loadtest/wsfanout

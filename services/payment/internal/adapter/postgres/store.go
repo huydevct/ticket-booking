@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/huydevct/ticket-booking/pkg/dbx"
 	"github.com/huydevct/ticket-booking/pkg/outbox"
 	"github.com/huydevct/ticket-booking/pkg/tracing"
 	"github.com/huydevct/ticket-booking/services/payment/internal/adapter/messaging"
@@ -26,6 +27,8 @@ func Connect(ctx context.Context, url string, maxConns int32) (*pgxpool.Pool, er
 		return nil, fmt.Errorf("parse database url: %w", err)
 	}
 	cfg.MaxConns = maxConns
+	// Give up on a vanished database in seconds, not minutes (failover, deleted pod).
+	dbx.Harden(cfg)
 	cfg.ConnConfig.Tracer = tracing.NewPgxTracer() // a span per query, COPY and pool wait
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {

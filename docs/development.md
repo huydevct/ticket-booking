@@ -28,20 +28,22 @@ ticket-booking/
 ├── proto/                      # Protobuf contracts (payment/v1: payment.proto = gRPC, messages.proto = Kafka commands/events;
 │                               #   booking/v1/seat_events.proto = seat events for realtime)
 ├── gen/go/                     # module: Go code generated from proto/ (committed, do not edit)
-├── pkg/                        # module: shared infrastructure (logx, clock, svcauth, grpcx, tracing, admin, migrate, kafkax, outbox, testkit)
+├── pkg/                        # module: shared infrastructure (logx, clock, svcauth, grpcx, tracing, admin, migrate, dbx, kafkax, outbox, testkit)
 ├── buf.yaml, buf.gen.yaml      # buf lint/breaking rules, code generation
 ├── compose/postgres/initdb.d/  # SQL run on a fresh Postgres volume (creates the payment database)
-├── compose/observability/      # Prometheus (scrape config, SLO rules + promtool tests), Tempo, Grafana (datasources, dashboards)
+├── compose/observability/      # Prometheus (scrape config, SLO + ops alert rules + promtool tests), Tempo, Grafana (datasources, dashboards)
 ├── .github/                    # workflows (ci.yml, release.yml), scripts (change detection), setup (ruleset, github-setup.sh), dependabot
-├── Dockerfile, .dockerignore   # one image per service (all its commands), distroless nonroot
+├── Dockerfile, .dockerignore   # one image per service (all its commands), distroless nonroot (docs/docker.md)
 ├── Tiltfile                    # local Kubernetes dev loop (make tilt-up)
 ├── deploy/                     # kind + Calico, k3s (prod host), Argo CD apps, platform, Helm values, Kustomize base/overlays/data, scripts (docs/kubernetes.md)
-├── docs/                       # documentation + ADRs
-├── loadtest/                   # k6 seat contention test (seed, script, verification)
+├── docs/                       # documentation + ADRs; assets/demo.gif (make demo-gif)
+├── scripts/                    # demo.sh (make demo), demo.tape + demo-recorder.Dockerfile (make demo-gif)
+├── loadtest/                   # k6: seat contention test (seed, script, verification), prod.js (make loadtest-prod)
 │   ├── sagachaos/              # module: chaos test of the checkout saga (make chaos-saga) + checkout latency (make checkout-latency)
 │   ├── wsfanout/               # module: memory per WebSocket + fan-out latency (make ws-fanout)
-│   └── rollout/                # module: zero-downtime rollout check on Kubernetes (make k8s-rollout-test)
-├── compose.yaml                # local infrastructure
+│   ├── rollout/                # module: zero-downtime rollout check on Kubernetes (make k8s-rollout-test)
+│   └── k8schaos/               # module: delete pods mid-traffic in a cluster, check what users saw and the data (make k8s-chaos)
+├── compose.yaml                # local infrastructure; profiles obs (observability) and app (everything in containers)
 ├── Makefile                    # all dev commands
 ├── .golangci.yml               # lint/format configuration
 ├── .env.example                # infrastructure config template
@@ -57,6 +59,8 @@ Run `make` (or `make help`) for the full list.
 |---|---|---|
 | Tools | `tools` | Install pinned tools into `./bin` |
 | Infrastructure | `up` / `down` / `nuke` | Start / stop / stop and delete data |
+| | `app-up` / `app-down` | The whole system in containers (compose profile `app`, [docker.md](docker.md#profile-app-the-whole-system-in-one-command)) / remove those containers |
+| | `demo`, `demo-gif` | Scripted purchase through the API (needs `app-up`) / record it as `docs/assets/demo.gif` with VHS |
 | | `ps`, `logs s=<svc>`, `psql [SERVICE=<svc>]` | Status, logs, open a psql shell on the service's database |
 | | `db-create SERVICE=<svc>` | Create the service's database if it does not exist (needed for `payment` on a volume created before Phase 3) |
 | Dev | `run SERVICE=<svc>` | Run a service's API with `services/<svc>/.env` (`booking`, `payment`, `realtime`) |
@@ -70,11 +74,12 @@ Run `make` (or `make help`) for the full list.
 | Quality | `fmt`, `lint`, `test`, `test-unit`, `cover`, `check` | Format, lint, all tests, unit tests only, coverage, lint + test |
 | Migrations | `migrate-create name=<x>`, `migrate-up`, `migrate-down`, `migrate-status` | Manage migrations (goose) |
 | Load test | `loadtest strategy=<s>`, `loadtest-all` | k6 seat contention test (**wipes the local DB**) |
+| | `loadtest-prod BASE_URL=… ADMIN_EMAIL=… ADMIN_PASSWORD=…` | Moderate k6 traffic against a deployment ([kubernetes.md › Chaos and load](kubernetes.md#chaos-and-load-in-the-cluster)) |
 | Chaos | `chaos-saga [ARGS="…"]` | Kill payment in the middle of checkouts, restart it, verify both databases are consistent (own DBs, see below) |
 | Realtime | `ws-fanout [ARGS="-conns 10000"]` | Open N WebSocket connections to a real realtime binary: memory per connection, fan-out latency (see below) |
 | Observability | `obs-up` / `obs-down` | Start / stop Prometheus, Tempo and Grafana (with the infrastructure) — [observability.md](observability.md) |
 | | `obs-reload` | Reload Prometheus after editing its config or rules |
-| | `rules-test` | `promtool check config` + unit tests of the SLO rules and alerts |
+| | `rules-test` | `promtool check config` + unit tests of the SLO and ops alert rules |
 | Performance | `bench [BENCH=<regex>] [COUNT=n]` | Go benchmarks of every module (`-short`: Docker tests are skipped) |
 | | `benchstat old=<f> new=<f>` | Compare two `make bench` outputs with significance testing |
 | | `checkout-latency [ARGS="…"]` | Sequential checkouts against real binaries: confirm → confirmed p50/p90/p99 + idle DB load (see below) |
@@ -91,6 +96,7 @@ Run `make` (or `make help`) for the full list.
 | | `k8s-addons`, `k8s-images`, `k8s-validate` | Helm add-ons / build + `kind load` the images / server-side dry run of every kustomization |
 | | `k8s-seed [SEATS=n]`, `k8s-psql [SERVICE=]` | Demo event in the cluster (empties booking tables) / psql into the cluster database |
 | | `k8s-netpol-check`, `k8s-rollout-test [ARGS=…]` | NetworkPolicy allow/deny matrix / dropped requests during a rolling update |
+| | `k8s-chaos SCENARIO=payment\|postgres [CONTEXT= API=]` | Delete payment pods / the PostgreSQL primary under traffic, check what users saw and the data |
 | Production (context `k3s-home`, [deployment.md › I](deployment.md#i-production-k3s-at-home-argo-cd-cloudflare-tunnel)) | `prod-config DOMAIN= R2_ACCOUNT_ID=` | Put the domain and Cloudflare account ID into the prod manifests (once) |
 | | `argocd-bootstrap`, `argocd-password`, `argocd-ui` | Install Argo CD + the root app (once) / initial admin password / UI on :8080 by port-forward |
 | | `seal-secrets [NAMES=…]`, `sealed-secrets-key-backup` | Create/rotate SealedSecrets / export the controller's private key for offline storage |
@@ -387,9 +393,11 @@ Docs are organized **by topic**, not by phase. When code changes, update the mat
 | New Make target, tool or convention | `development.md` |
 | Changed setup/run steps | `getting-started.md`, `README.md` |
 | New metric, span, SLO, alert or dashboard panel | `observability.md` (+ `compose/observability/`) |
-| Manifest, image, probe, resource, network policy, Helm value | `kubernetes.md` (+ `deploy/`) |
+| Dockerfile, compose service or profile | `docker.md` |
+| Manifest, probe, resource, network policy, Helm value | `kubernetes.md` (+ `deploy/`) |
+| A failure mode found, an alert added | `runbooks.md` (+ `runbook_url` of the alert) |
 | Workflow, CI check, scanner policy, release step | `ci-cd.md` (+ `.github/`), and the steps in `deployment.md` › H |
 | Any step to install, deploy, operate or tear down infrastructure | `deployment.md` — the step-by-step runbook, with the plain commands and a check per step |
 | Architecture decision | New ADR + table in `architecture.md` |
 
-When a new topic appears, create a new file in `docs/` and link it from the table in `README.md` (expected: `operations.md`).
+When a new topic appears, create a new file in `docs/` and link it from the table in `README.md` .

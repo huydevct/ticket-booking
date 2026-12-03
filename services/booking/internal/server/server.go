@@ -58,7 +58,9 @@ func New(d Deps) (*Server, error) {
 		TTL:      d.Config.Auth.AccessTokenTTL,
 	}, d.Clock.Now)
 
-	authSvc, err := app.NewAuthService(repos, store, authn.NewArgon2id(d.PasswordParams), tokens,
+	authSvc, err := app.NewAuthService(repos, store, authn.NewArgon2id(d.PasswordParams, authn.Limits{
+		Concurrency: d.Config.Auth.HashConcurrency, MaxWait: d.Config.Auth.HashMaxWait,
+	}), tokens,
 		d.Clock, d.Config.Auth.RefreshTokenTTL, d.Logger)
 	if err != nil {
 		return nil, fmt.Errorf("create auth service: %w", err)

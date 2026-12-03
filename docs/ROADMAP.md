@@ -6,7 +6,7 @@
 >
 > Cách dùng: tick `[x]` khi xong. Mỗi phase chỉ coi là xong khi đạt **"Xong khi"** và tự trả lời được **"Tự hỏi"**. Mỗi quyết định kiến trúc quan trọng ghi 1 ADR trong `docs/adr/`.
 
-**Tiến độ:** Phase 0 ☑ · 1 ☑ · 2 ☑ · 3 ☑ · 4 ☑ · 5 ☑ · 6 ☑ · 7 ☑ · 8 ◐ · 9 ◐ · 10 ☐
+**Tiến độ:** Phase 0 ☑ · 1 ☑ · 2 ☑ · 3 ☑ · 4 ☑ · 5 ☑ · 6 ☑ · 7 ☑ · 8 ◐ · 9 ◐ · 10 ◐
 
 ---
 
@@ -783,14 +783,34 @@ sẵn script/docs, chờ bạn làm trên máy thật hoặc trong dashboard (b�
 
 ## Phase 10 — Hardening & Showcase (~1 tuần)
 
-- [ ] k6 chạy nhắm prod (tải vừa phải)
-- [ ] Chaos: xoá pod payment giữa saga, xoá pod Postgres primary
-- [ ] Runbooks: DB đầy, Kafka consumer lag, cert/tunnel down
-- [ ] README: sơ đồ, link ADR, kết quả benchmark, demo GIF, hướng dẫn chạy local
-- [ ] Viết bài blog tổng kết (tuỳ chọn)
-- [ ] Cập nhật documentation (`README.md`, `docs/`) theo thay đổi của phase
+Kết quả và lý do: [`docs/kubernetes.md` › Chaos and load](kubernetes.md#chaos-and-load-in-the-cluster),
+[`docs/runbooks.md`](runbooks.md), [`docs/docker.md`](docker.md), quyết định: [ADR-0020](adr/0020-hardening-from-chaos.md). Các bước:
+[`docs/deployment.md` › J](deployment.md#j-everything-in-containers-demo-chaos-and-load-tests), tắt: [› F10](deployment.md#f10-containers-demo-and-tests-phase-10).
+
+Quy ước như Phase 9: **[x]** = có trong repo và đã chạy (cluster kind riêng `tb-chaos`, 2026-12-03); **[ ] 🖐** = chờ production thật.
+
+- [x] k6 nhắm prod: `loadtest/prod.js` + `make loadtest-prod` (đọc 20 req/s + đặt/huỷ đơn 2/s, ngưỡng p95, setup chậm để không dính
+  rate limit của Cloudflare). Tập dượt trên kind: 7.951 request, 0 lỗi, p95 ≤ 17 ms
+- [ ] 🖐 Chạy `make loadtest-prod` vào `https://api.<domain>` sau khi production chạy (J3)
+- [x] Chaos: `loadtest/k8schaos` + `make k8s-chaos` — xoá pod payment giữa saga (40/40 confirmed, settle 35 s, ledger cân); xoá pod
+  Postgres primary dưới tải (1 instance: Ready sau ~11 s, 0 write đã xác nhận bị mất). Tìm ra **2 bug thật**, đã sửa và kiểm lại:
+  - 20 lượt đăng ký đồng thời làm booking-api **OOMKilled** (argon2id 19 MiB mỗi lần) → semaphore + 503
+    (`PASSWORD_HASH_CONCURRENCY`); sau khi sửa: 150 lượt đồng thời, không restart
+  - Sau failover, outbox relay **đứng nhiều phút** (pool ping và `LISTEN` treo trên TCP tới IP của pod đã chết) → `pkg/dbx`
+    (ping timeout, keepalive, `TCP_USER_TIMEOUT`); trước: 2/4 lần đứng, sau: 0/7
+- [ ] 🖐 (Tuỳ chọn) Chạy `make k8s-chaos` trên production (J3)
+- [x] Runbooks: `docs/runbooks.md` — DB đầy, Kafka consumer lag/dead letter, cert/tunnel down, outbox kẹt, Postgres primary down, backup
+  hỏng; alert mới `OutboxStuck`, `KafkaDeadLetters`, `KafkaConsumerRetrying` (có unit test promtool) trỏ `runbook_url` về đó.
+  🖐 Đưa rule lên Grafana Cloud (J4)
+- [x] README: sơ đồ (mermaid), bảng kết quả đo kèm lệnh tái hiện, link ADR, demo GIF (`docs/assets/demo.gif`, `make demo-gif` bằng VHS
+  trong Docker), chạy local bằng một lệnh (`make up && make app-up && make demo`, compose profile `app`)
+- [ ] Viết bài blog tổng kết (tuỳ chọn) — chưa viết
+- [x] Cập nhật documentation: `docker.md` (mới), `runbooks.md` (mới), `kubernetes.md`, `deployment.md` (J, F10), `observability.md`,
+  `configuration.md`, `development.md`, `getting-started.md`, `api.md` + OpenAPI (503 khi login quá tải), ADR-0020
 
 **Xong khi:** người lạ đọc README hiểu hệ thống trong 5 phút và chạy được local.
+- Kiểm chứng: bản copy sạch của repo (không `bin/`, không `.env`, không Go) → `make up && make app-up && make demo` chạy trọn: một người
+  mua 201, người kia 409, đơn `confirmed` sau ~0,3–0,5 s. README mở đầu bằng GIF đó, sơ đồ, 3 lệnh, bảng kết quả đo.
 
 ---
 

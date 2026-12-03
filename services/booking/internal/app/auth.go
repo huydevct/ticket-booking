@@ -45,7 +45,7 @@ func NewAuthService(repos Repositories, uow UnitOfWork, hasher PasswordHasher, t
 ) (*AuthService, error) {
 	// Hash of a random password, verified against when the email does not exist,
 	// so "unknown email" and "wrong password" take the same time (no user enumeration).
-	dummy, err := hasher.Hash(rand.Text())
+	dummy, err := hasher.Hash(context.Background(), rand.Text())
 	if err != nil {
 		return nil, fmt.Errorf("compute dummy hash: %w", err)
 	}
@@ -66,7 +66,7 @@ func (s *AuthService) Register(ctx context.Context, email, password string) (dom
 	if err := domain.ValidatePassword(password); err != nil {
 		return domain.User{}, err
 	}
-	hash, err := s.hasher.Hash(password)
+	hash, err := s.hasher.Hash(ctx, password)
 	if err != nil {
 		return domain.User{}, fmt.Errorf("hash password: %w", err)
 	}
@@ -87,13 +87,15 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (TokenP
 	u, err := s.repos.Users.GetByEmail(ctx, email)
 	switch {
 	case errors.Is(err, domain.ErrNotFound):
-		_, _ = s.hasher.Verify(password, s.dummyHash)
+		if _, err := s.hasher.Verify(ctx, password, s.dummyHash); err != nil {
+			return TokenPair{}, err // saturated: same answer as for an existing email
+		}
 		return TokenPair{}, errInvalidCredentials
 	case err != nil:
 		return TokenPair{}, err
 	}
 
-	ok, err := s.hasher.Verify(password, u.PasswordHash)
+	ok, err := s.hasher.Verify(ctx, password, u.PasswordHash)
 	if err != nil {
 		return TokenPair{}, fmt.Errorf("verify password: %w", err)
 	}

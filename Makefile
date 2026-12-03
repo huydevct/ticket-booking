@@ -180,12 +180,35 @@ up: ## Start Postgres, Valkey, Redpanda (+ Console) and wait until healthy
 	docker compose up -d --wait
 
 .PHONY: down
-down: ## Stop containers (keep data), observability stack included
-	docker compose --profile obs down
+down: ## Stop containers (keep data), observability stack and app containers included
+	docker compose --profile obs --profile app down
 
 .PHONY: nuke
 nuke: ## Stop containers AND delete all local data volumes
-	docker compose --profile obs down -v
+	docker compose --profile obs --profile app down -v
+
+.PHONY: app-up
+app-up: ## The whole system in containers, one command: API http://localhost:8000/docs, WebSocket :8085
+	docker compose --profile app up -d --build
+	@printf 'waiting for the API'; for i in $$(seq 90); do \
+		curl -fs -o /dev/null http://localhost:$(or $(BOOKING_HTTP_PORT),8000)/readyz && { echo; echo "ready: http://localhost:$(or $(BOOKING_HTTP_PORT),8000)/docs — try: make demo"; exit 0; }; \
+		printf .; sleep 2; done; echo; docker compose --profile app ps -a; exit 1
+
+.PHONY: demo
+demo: ## Two-minute tour through the API: publish an event, two buyers race for a seat, checkout saga (needs app-up)
+	API=http://localhost:$(or $(BOOKING_HTTP_PORT),8000) WS=ws://localhost:$(or $(REALTIME_PORT),8085) scripts/demo.sh
+
+.PHONY: demo-gif
+demo-gif: ## Record docs/assets/demo.gif of `make demo` with VHS (in Docker; needs app-up)
+	docker build -q -t ticket-booking/demo-recorder -f scripts/demo-recorder.Dockerfile scripts >/dev/null
+	docker run --rm --network host -v "$(CURDIR):/vhs" -w /vhs --user "$$(id -u):$$(id -g)" -e HOME=/tmp \
+		-e PROMOTE="psql -q postgres://$(or $(POSTGRES_USER),booking):$(or $(POSTGRES_PASSWORD),booking)@localhost:$(or $(POSTGRES_PORT),5432)/booking" \
+		-e API=http://localhost:$(or $(BOOKING_HTTP_PORT),8000) -e WS=ws://localhost:$(or $(REALTIME_PORT),8085) \
+		ticket-booking/demo-recorder scripts/demo.tape
+
+.PHONY: app-down
+app-down: ## Stop and remove the app containers (infrastructure and data stay)
+	docker compose --profile app rm -sf booking-api booking-worker booking-migrate payment-api payment-worker payment-migrate mockbank realtime
 
 .PHONY: ps
 ps: ## Show container status
@@ -228,7 +251,7 @@ obs-reload: ## Reload Prometheus config and rules after editing compose/observab
 .PHONY: rules-test
 rules-test: ## Check the Prometheus config and unit-test the SLO / alert rules with promtool
 	docker run --rm -v $(PROM_DIR):/etc/prometheus:ro --entrypoint promtool $(PROMETHEUS_IMAGE) check config /etc/prometheus/prometheus.yml
-	docker run --rm -v $(PROM_DIR):/etc/prometheus:ro --entrypoint promtool $(PROMETHEUS_IMAGE) test rules /etc/prometheus/tests/slo_test.yml
+	docker run --rm -v $(PROM_DIR):/etc/prometheus:ro --entrypoint promtool $(PROMETHEUS_IMAGE) test rules /etc/prometheus/tests/slo_test.yml /etc/prometheus/tests/ops_test.yml
 
 # ---------------------------------------------------------------------------
 ##@ Development
@@ -413,6 +436,17 @@ loadtest: build-bin ## Seat contention test: make loadtest strategy=conditional|
 loadtest-all: build-bin ## Run the seat contention test for all three strategies
 	@for s in conditional pessimistic redis; do ./loadtest/run.sh $$s; done
 
+K6_IMAGE ?= grafana/k6:1.8.3
+.PHONY: loadtest-prod
+loadtest-prod: ## Moderate traffic against a deployment: make loadtest-prod BASE_URL=https://api.<domain> ADMIN_EMAIL=… ADMIN_PASSWORD=… (or EVENT_ID=…)
+	@test -n "$(BASE_URL)" || (echo "usage: make loadtest-prod BASE_URL=https://api.<domain> ADMIN_EMAIL=… ADMIN_PASSWORD=… [RATE=20 BOOK_RATE=2 DURATION=3m]" && exit 1)
+	@mkdir -p loadtest/results
+	docker run --rm -i --network host --user "$$(id -u):$$(id -g)" -v "$(CURDIR)/loadtest:/loadtest" \
+		-e BASE_URL="$(BASE_URL)" -e EVENT_ID="$(EVENT_ID)" -e ADMIN_EMAIL="$(ADMIN_EMAIL)" -e ADMIN_PASSWORD \
+		-e RATE="$(or $(RATE),20)" -e BOOK_RATE="$(or $(BOOK_RATE),2)" -e DURATION="$(or $(DURATION),3m)" \
+		-e USERS="$(or $(USERS),10)" -e CHECKOUT="$(CHECKOUT)" \
+		$(K6_IMAGE) run --summary-export /loadtest/results/prod-summary.json /loadtest/prod.js
+
 .PHONY: chaos-saga
 chaos-saga: ## Kill payment mid-checkout, restart it, verify consistency (uses its own booking_chaos + payment_chaos DBs)
 	$(MAKE) build-bin SERVICE=booking
@@ -531,6 +565,14 @@ k8s-seed: ## Demo data in the cluster: a published event with SEATS seats (EMPTI
 .PHONY: k8s-rollout-test
 k8s-rollout-test: ## Zero-downtime check: steady traffic through the NodePort while services roll (ARGS="…")
 	cd loadtest/rollout && go run . -kubectl "$(BIN_DIR)/kubectl" -context $(KUBE_CONTEXT) $(ARGS)
+
+# Chaos in a running cluster (docs/kubernetes.md › Chaos): kind by default; production with
+# CONTEXT=k3s-home API=https://api.<domain>. Creates its own users and event, resets nothing.
+SCENARIO ?= payment
+.PHONY: k8s-chaos
+k8s-chaos: ## Delete pods mid-traffic and check the data: SCENARIO=payment|postgres [CONTEXT=… API=… ARGS="…"]
+	cd loadtest/k8schaos && go run . -kubectl "$(BIN_DIR)/kubectl" -context $(or $(CONTEXT),$(KUBE_CONTEXT)) \
+		-api $(or $(API),http://localhost:30080) -scenario $(SCENARIO) $(ARGS)
 
 # ---------------------------------------------------------------------------
 ##@ Production — k3s at home + Argo CD (docs/deployment.md › I). Cloudflare steps are manual.

@@ -66,26 +66,9 @@ running pods until someone restarts them.
 
 ## Images
 
-`Dockerfile` at the root, one image per service (`--build-arg SERVICE=booking|payment|realtime`) holding every command of that service
-under `/app/` (`api`, `worker`, `migrate`, `mockbank`); a Deployment picks one with `command: ["/app/worker"]`.
-
-| Property | How |
-|---|---|
-| Multi-stage | `golang:…-alpine` builds, `gcr.io/distroless/static-debian13:nonroot` runs: no shell, no package manager, CA certificates + tzdata only |
-| Static binary | `CGO_ENABLED=0`, `-trimpath`, `-ldflags "-s -w"` |
-| Non-root | distroless `nonroot` user, uid **65532**; `USER 65532:65532` |
-| Read-only FS | the binaries never write to disk; `readOnlyRootFilesystem: true` in every pod |
-| Reproducible base | both base images pinned **by digest** (a tag can be moved) |
-| Cross-compilation | `FROM --platform=$BUILDPLATFORM` + `GOOS/GOARCH=$TARGETOS/$TARGETARCH`: `docker buildx build --platform linux/arm64` builds natively, no QEMU |
-| Cache | dependency download in its own layer (only `go.mod`/`go.sum` copied first); BuildKit cache mounts for the module and build caches |
-| Version | `--build-arg VERSION=<git sha>` → linker flag `pkg/tracing.Version` → `service.version` on every span (no `.git` in the build context) |
-| Small context | `.dockerignore` allows only `pkg/`, `gen/go/`, `services/` (minus `.env`, tests) |
-
-Sizes: realtime **24 MB**, payment **79 MB**, booking **82 MB** (3–4 static binaries of ~20 MB each).
-
-The build uses `GOWORK=off`: each service builds from its own `go.mod`, whose `replace` directives point at `pkg` and `gen/go`. This
-caught a real bug — `services/realtime/go.mod` was not tidy outside the workspace (the workspace hid it); run
-`GOWORK=off go mod tidy` in a module after changing `pkg`'s dependencies.
+One image per service (`ticket-booking/booking|payment|realtime`) holding every command of that service under `/app/`; a
+Deployment picks one with `command: ["/app/worker"]`. Distroless, non-root (uid 65532), static binaries, base images pinned by
+digest, 24–82 MB. How they are built and why: [docker.md › Images](docker.md#images).
 
 ## Workloads
 
@@ -103,8 +86,9 @@ caught a real bug — `services/realtime/go.mod` was not tidy outside the worksp
 - **No CPU limits.** A CPU limit throttles the process even when the node is idle, which shows up as latency spikes; the request
   reserves the CPU the pod needs and is what the HPA measures against. **Memory limit = request**: no overcommit, so a pod is never
   OOM-killed because a neighbour grew. `GOMEMLIMIT` is set from the limit (downward API), so the Go GC works harder before the kernel kills.
-- booking-api needs 256Mi because each concurrent login/registration hashes with argon2id (19 MiB). Many simultaneous logins can still
-  exceed it; a semaphore around hashing would bound it (not done yet).
+- booking-api needs 256Mi because each concurrent login/registration hashes with argon2id (19 MiB). At most
+  `PASSWORD_HASH_CONCURRENCY` (4) hashes run at once; a request waits up to `PASSWORD_HASH_MAX_WAIT` (3 s) for a slot, then gets 503.
+  Before that bound, 20 simultaneous registrations got the pod OOM-killed ([Chaos and load](#chaos-and-load-in-the-cluster)).
 - realtime: ~34 KiB per WebSocket ([realtime.md › Capacity](realtime.md#capacity)) → 512Mi holds `WS_MAX_CONNECTIONS` (10 000). It scales on
   memory too; scale-down is slow (one pod per 5 minutes) because removing a pod disconnects its clients.
 - Workers run 1 replica: more are safe (advisory lock for the relay, `SKIP LOCKED` for expiry, consumer groups) but unnecessary.
@@ -227,15 +211,103 @@ idempotent requests on another upstream).
 `tilt ci` does the same and exits when everything is healthy (or fails) — used to verify the setup: **3 min 33 s** from an empty cluster
 to all workloads healthy (add-ons included), ~1 min for later runs.
 
+## Chaos and load in the cluster
+
+Two tools run against a deployed system: kind, or production with `CONTEXT=k3s-home API=https://api.<domain>`. Both create their own
+users and event through the API and reset nothing.
+
+```bash
+make k8s-chaos SCENARIO=payment       # delete every payment-api and payment-worker pod mid-checkout
+make k8s-chaos SCENARIO=postgres      # delete the PostgreSQL primary pod while users place and cancel orders
+make loadtest-prod BASE_URL=https://api.<domain> ADMIN_EMAIL=… ADMIN_PASSWORD=…   # k6, moderate, through Cloudflare
+```
+
+### `make k8s-chaos` (`loadtest/k8schaos`)
+
+How it works:
+- **Setup.** It registers users, makes one of them admin (one SQL `UPDATE` through `kubectl exec … psql` in the primary pod, so no
+  database password or port-forward is needed), then creates a published event.
+- **The kill.** Pods are deleted with `--grace-period=0 --force`, like a node crash: no graceful shutdown.
+- **`payment` scenario.** 20 checkouts, then the payment pods are deleted, then 20 more checkouts while Kubernetes replaces them.
+  It waits until every order of the run has finished. The checks:
+  - confirmed ⇔ payment succeeded; failed ⇒ not charged, or refunded;
+  - seats consistent with orders;
+  - ledger balanced;
+  - both outboxes empty within a minute.
+- **`postgres` scenario.**
+  - 8 buyers loop on *place an order → cancel it*. Each step is retried with the same `Idempotency-Key` until the API answers, as a
+    well-behaved client does. A reader fetches the seat map at the same time.
+  - After 10 s the primary is deleted. The tool records every request and prints the error window and a per-second timeline.
+  - Then it checks that every order the API **acknowledged** (201) is in the database, and every acknowledged cancel stuck. The
+    `payment` checks run as well.
+
+Results (kind, 3 nodes, Phase 10):
+
+| Scenario | Result |
+|---|---|
+| `payment` | 40/40 orders `confirmed`, all settled 35 s after the kill (the saga's 30 s step timeout re-sends the lost commands), data consistent |
+| `postgres`, 1 instance (production shape) | `pg` Ready again after **10.9–11.3 s**; clients see errors for **1–6 s** (requests first hang up to ~7 s, then fail fast); 0 acknowledged writes lost (3 runs) |
+| `postgres`, 2 instances (failover to a standby) | Ready after **32–43 s**; errors for **~16–19 s**; 0 lost (4 runs) |
+
+With one instance, CloudNativePG recreates the pod on the same volume, and that is faster than promoting a standby. The standby buys
+safety against losing the disk or the node, not a faster recovery from a crashed pod. On one machine it shares the disk anyway, so
+production keeps one instance ([ADR-0020](adr/0020-hardening-from-chaos.md)).
+
+### What it found
+
+Two real bugs, both fixed and verified with the same test:
+
+1. **20 simultaneous registrations OOM-killed booking-api.**
+   - Cause: argon2id allocates 19 MiB per hash; 20 at once plus the baseline exceeded the 256 Mi limit.
+   - Fix: a semaphore in `internal/adapter/authn` (`PASSWORD_HASH_CONCURRENCY`, `PASSWORD_HASH_MAX_WAIT` → 503).
+   - After the fix: 150 simultaneous registrations, all 201, no restart.
+   - The Cloudflare rate limit (20 per 10 s per IP) does not protect against this: many IPs are enough.
+2. **The outbox relay stalled for many minutes after a PostgreSQL failover.**
+   - Symptom: `relay stuck? … 448 unpublished, oldest 90s`; checkouts stayed `confirming`.
+   - Cause: a goroutine dump (`/debug/pprof/goroutine`) showed the relay and the saga timeout loop waiting in `pgxpool.Acquire`. The
+     pool's liveness pings were hanging on connections to the **deleted pod's IP**, and so was the `LISTEN` connection.
+   - Why it hangs: packets to a vanished IP are dropped, not refused, so the kernel retransmits for ~15 minutes (`tcp_retries2`).
+     The worker's loops have no deadline, and pgx's default ping has no timeout.
+   - Fix: `pkg/dbx.Harden`, used by both services' pools:
+     - ping timeout 2 s: a dead connection is destroyed and the pool takes another;
+     - TCP keepalive 10 s + 3 × 5 s instead of Go's ~150 s;
+     - `TCP_USER_TIMEOUT` 15 s: data unacknowledged that long ⇒ the connection is dead.
+   - Before the fix: 2 stalls in 4 deletes with a standby. After: 0 in 4 with a standby, 0 in 3 with one instance, every outbox empty
+     within a second.
+
+### `make loadtest-prod` (`loadtest/prod.js`)
+
+Moderate traffic through the real path (Cloudflare → tunnel → Traefik → pods), not a stress test. It checks what a user feels:
+
+- **Scenarios:**
+  - `browse`, `RATE`/s (default 20): events, an event, its seat map;
+  - `book`, `BOOK_RATE`/s (default 2): place an order for a free seat, then cancel it, so the event can be reused. `CHECKOUT=1` pays
+    instead and uses up seats.
+- **Thresholds:**
+  - < 1 % failed requests (409 *seat taken* counts as expected);
+  - p95 < 500 ms for reads, < 800 ms for orders.
+- **Setup:** registers `USERS` buyers slowly, 1.1 s between auth calls, under the Cloudflare rate limit on `/v1/auth/` (I7).
+- **The event:** with `ADMIN_EMAIL`/`ADMIN_PASSWORD` it creates and publishes its own; or pass `EVENT_ID`.
+- **Making the admin in production:**
+  1. Register through the API.
+  2. ``bin/kubectl --context k3s-home -n ticket-booking-data exec -i pg-1 -c postgres -- psql -d booking -c "UPDATE users SET role='admin' WHERE email='you@…'"``.
+- **Not run against production yet**: production is not up (Phase 9 manual steps).
+- **Rehearsal against kind** (NodePort, no Cloudflare in the path, 2 min): 7,951 requests, **0 failed**. p95: reads 4.5–9 ms, place
+  order 16.6 ms, cancel 12.9 ms. Through Cloudflare from home, expect the edge round trip on top (tens of ms).
+- **Bot Fight Mode** (I7) may answer scripted clients with a challenge (403 HTML): if k6 reports 403s, switch it off for the test.
+
 ## Known gaps
 
 - Occasional 2 s timeouts during rollouts (see above), root cause open.
-- One PostgreSQL instance and one Redpanda broker locally: no failover is exercised.
+- One Redpanda broker locally and in production: losing it stops Kafka until it is back (the outboxes keep the messages).
 - Locally: no Ingress (NodePorts through kind's port mappings), and the observability stack (Phase 6) runs in compose — local pods set
   no `OTEL_EXPORTER_OTLP_ENDPOINT`. Production has both (below).
 - Production is one node: a hardware failure is downtime until the rebuild (I9 of the runbook, ~1 h). No standby PostgreSQL, one Redpanda
   broker. The home internet line is a single point of failure too.
-- argon2id memory per login is not bounded (see Workloads).
+- While PostgreSQL is down, every API pod fails readiness at the same time, so the Service has no endpoint and clients get a
+  connection reset or Traefik's 503, not the API's own problem response. Accepted: without the database the API cannot serve anyway.
+- No consumer-lag metric (the alerts watch retries, dead letters and the outbox instead) and no tool to replay dead letters
+  ([runbooks.md](runbooks.md#kafka-consumer-lag-or-dead-letters)). `inbox_messages` is never cleaned up.
 - Images are built for `linux/amd64` only by default; `docker buildx build --platform linux/arm64` works (cross-compiled) but no
   multi-arch manifest is pushed (release builds `linux/amd64` only).
 

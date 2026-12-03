@@ -137,6 +137,19 @@ One alert, `SLOBurnRateHigh`, with four rules (multi-window, multi-burn-rate —
 Both windows must exceed the threshold: the long one proves it is significant, the short one that it is still happening (so the alert
 resolves soon after a fix). Locally alerts show in Prometheus (`/alerts`) and on the dashboard; there is no Alertmanager yet.
 
+### Operational alerts
+
+`compose/observability/prometheus/rules/ops.yml` (tests: `tests/ops_test.yml`) covers failures that break the system before any request
+fails. Each alert carries a `runbook_url` into [runbooks.md](runbooks.md):
+
+| Alert | Expression (summary) | Severity | Why |
+|---|---|---|---|
+| `OutboxStuck` | `outbox_oldest_pending_age_seconds > 60` for 2 m, per job | page | The relay normally publishes within milliseconds; a minute means it is stuck (Kafka down, or a dead DB connection — found by chaos in Phase 10) |
+| `KafkaDeadLetters` | any `kafka_consumer_messages_total{outcome="dead_lettered"}` increase in 15 m | ticket | A message was given up on: diagnose it |
+| `KafkaConsumerRetrying` | > 50 % of messages `retried`, for 10 m | ticket | The handler's dependency is failing; lag grows |
+
+In production these rules have to be loaded into Grafana Cloud by hand ([deployment.md › J4](deployment.md#j-everything-in-containers-demo-chaos-and-load-tests)).
+
 ## Dashboard
 
 **Ticket booking — RED** (`compose/observability/grafana/dashboards/ticket-booking-red.json`, provisioned; edits in the UI are allowed,
@@ -222,7 +235,8 @@ p50 204 → 35 ms, p99 418 → 60 ms. `ARGS="-orders 100 -outbox-poll 200ms"` to
 
 ## Known gaps
 
-- No Alertmanager or notification channel yet (Phase 8, Grafana Cloud).
+- No Alertmanager locally; in production, notifications come from Grafana Cloud once the rules are loaded there (J4, manual).
+- No consumer-lag metric: lag is read with `rpk group describe` ([runbooks.md](runbooks.md#kafka-consumer-lag-or-dead-letters)).
 - No log aggregation locally (Loki on Kubernetes, Phase 7).
 - Local Tempo keeps traces 72 h on a Docker volume; Prometheus 15 days.
 - The error-budget panel averages 5-minute ratios (not weighted by traffic) — fine for trends, not for an SLO report.

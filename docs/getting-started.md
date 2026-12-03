@@ -2,6 +2,17 @@
 
 How to set up the local development environment, run the code and run the tests.
 
+## Just want to see it run?
+
+No Go needed, only Docker, `make` and `curl`:
+
+```bash
+make up && make app-up && make demo     # then http://localhost:8000/docs
+```
+
+Everything runs in containers ([docker.md › Profile app](docker.md#profile-app-the-whole-system-in-one-command)). The rest of this
+page sets up the development environment, where the services run as processes on your machine.
+
 ## Requirements
 
 | Tool | Version | Check |
